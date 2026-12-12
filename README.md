@@ -1,0 +1,40 @@
+# Mono-WhatsApp
+
+WhatsApp Web Waist-2 (`monoagens.body.v1`) body binary `body-whatsapp` (powered by `whatsapp-rust 0.7`) — extracted from MonoHarness `plugins/whatsapp` into its own repository. Plugin id in MonoHarness Gateway remains `whatsapp`; binary name, config name (`plugins/whatsapp.toml` via `MONOAGENS_PLUGIN_CONFIG`), state/session directory (`MONOAGENS_PLUGIN_STATE_DIR`), pairing storage, and wire format are unchanged, so an existing paired session keeps working.
+
+## Build / test
+
+Requires the sibling SDK repository (unpublished gate, see `EXTRACTION.md`):
+
+```sh
+# layout: <staging>/Mono-SDK  <staging>/Mono-WhatsApp
+cargo test
+cargo build --release   # produces body-whatsapp
+```
+
+Offline smoke (no paired session, pure NDJSON on stdout):
+
+```sh
+./target/release/body-whatsapp --offline   # answer body/discover on stdin
+```
+
+Pairing (interactive, unchanged):
+
+```sh
+./target/release/body-whatsapp pair        # QR / phone-number pairing to stderr
+```
+
+## Configuration
+
+- Config file: `MONOAGENS_PLUGIN_CONFIG` (auto-generates a commented default `whatsapp.toml`; `auto_mark_read` defaults to `true`).
+- State/session: `MONOAGENS_PLUGIN_STATE_DIR` (fallback `MONOAGENS_BODY_STATE_DIR` via `monoagens-body-kit`); SQLite session at `$MONOAGENS_PLUGIN_STATE_DIR/session.db` unless overridden in config.
+
+## Conformance
+
+Waist-2 B-MUST conformance is authoritative in MonoHarness (`monoagens-conformance`). Run:
+
+```sh
+MONOHARNESS_DIR=/path/to/MonoHarness scripts/conformance.sh ./target/release/body-whatsapp
+```
+
+License: Apache-2.0.
