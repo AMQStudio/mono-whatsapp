@@ -18,8 +18,8 @@ use body_whatsapp::{
 };
 use crossterm::event::{self, Event as CrosstermEvent, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::tty::IsTty;
-use monoagens_body_kit::PersistentBodyRuntime;
-use monoagens_body_sdk::{
+use monoharness_body_kit::PersistentBodyRuntime;
+use monoharness_body_sdk::{
     BlobPutResult, BodyId, InboundFrame, OutboundBuilder, RpcId, Waist2Response,
     parse_inbound_line,
 };
@@ -484,7 +484,7 @@ async fn run_pair_command(
                             .await;
                     }
                     Event::PairPasskeyRequest(_) => {
-                        let msg = "❌ WhatsApp requested Passkey/WebAuthn verification ('SHORTCAKE_PASSKEY') for this account. Try pairing via phone number (`monoagens pair whatsapp --phone <number>`) or wait and retry.";
+                        let msg = "❌ WhatsApp requested Passkey/WebAuthn verification ('SHORTCAKE_PASSKEY') for this account. Try pairing via phone number (`monoharness pair whatsapp --phone <number>`) or wait and retry.";
                         pair_eprintln(msg);
                         let _ = signal_tx
                             .send(PairSignal::FatalError(
@@ -494,7 +494,7 @@ async fn run_pair_command(
                     }
                     Event::PairPasskeyError(err) => {
                         pair_eprintln(&format!(
-                            "❌ WhatsApp requested Passkey/WebAuthn verification ('SHORTCAKE_PASSKEY') for this account ({}). Try pairing via phone number (`monoagens pair whatsapp --phone <number>`) or wait and retry.",
+                            "❌ WhatsApp requested Passkey/WebAuthn verification ('SHORTCAKE_PASSKEY') for this account ({}). Try pairing via phone number (`monoharness pair whatsapp --phone <number>`) or wait and retry.",
                             err.error
                         ));
                         let _ = signal_tx
@@ -710,7 +710,7 @@ async fn run_pair_command(
                 }));
             } else {
                 eprintln!(
-                    "⏱️ Pairing timed out after {timeout_secs}s without connecting. Retry (`monoagens pair whatsapp --fresh`) or try phone-number pairing (`monoagens pair whatsapp --phone <country_code+number>`)."
+                    "⏱️ Pairing timed out after {timeout_secs}s without connecting. Retry (`monoharness pair whatsapp --fresh`) or try phone-number pairing (`monoharness pair whatsapp --phone <country_code+number>`)."
                 );
             }
         }
@@ -736,12 +736,12 @@ fn mirror_blob_put_if_present(line: &str, blob_lookup: &MemoryBlobLookup) {
     if val.get("method").and_then(Value::as_str) != Some("blob/put") {
         return;
     }
-    let Ok(params) = serde_json::from_value::<monoagens_body_sdk::BlobPutParams>(
+    let Ok(params) = serde_json::from_value::<monoharness_body_sdk::BlobPutParams>(
         val.get("params").cloned().unwrap_or(Value::Null),
     ) else {
         return;
     };
-    if let Ok(digest) = monoagens_body_sdk::verify_blob_put(&params)
+    if let Ok(digest) = monoharness_body_sdk::verify_blob_put(&params)
         && let Some(inline) = params.inline_bytes
     {
         let blob_ref = format!("blob://sha256/{digest}");
@@ -1024,9 +1024,9 @@ async fn run_live_stdio(
                                 let req = {
                                     let mut ob = ev_outbound.lock().expect("outbound lock");
                                     let id = ob.next_rpc_id();
-                                    monoagens_body_sdk::Waist2Request::new(
+                                    monoharness_body_sdk::Waist2Request::new(
                                         Some(id),
-                                        monoagens_body_sdk::Waist2Method::PerceptEmit,
+                                        monoharness_body_sdk::Waist2Method::PerceptEmit,
                                         *percept,
                                     )
                                 };
@@ -1038,9 +1038,9 @@ async fn run_live_stdio(
                                 let req = {
                                     let mut ob = ev_outbound.lock().expect("outbound lock");
                                     let id = ob.next_rpc_id();
-                                    monoagens_body_sdk::Waist2Request::new(
+                                    monoharness_body_sdk::Waist2Request::new(
                                         Some(id),
-                                        monoagens_body_sdk::Waist2Method::ApprovalResolve,
+                                        monoharness_body_sdk::Waist2Method::ApprovalResolve,
                                         resolve,
                                     )
                                 };

@@ -1,4 +1,4 @@
-//! Canonical `body-whatsapp` Waist-2 body (`monoagens.body.v1`) powered by `whatsapp-rust 0.7`.
+//! Canonical `body-whatsapp` Waist-2 body (`monoharness.body.v1`) powered by `whatsapp-rust 0.7`.
 
 #![forbid(unsafe_code)]
 

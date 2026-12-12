@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use monoagens_body_kit::{
+use monoharness_body_kit::{
     BargeInToken, BubbleSender, EchoRegistry, HonestCueThresholds, make_refused_receipt,
     make_terminal_receipt, deliver_split_bubbles,
 };
-use monoagens_body_sdk::{
+use monoharness_body_sdk::{
     ActionCancelParams, ActionCancelResult, ActionExecuteParams, ActionExecuteResult, ActionId,
     ApprovalResolveParams, ApprovalResolveResult, Audience, BodyDiscoverParams, BodyDiscoverResult,
     BodyHandler, BodyId, BodyShutdownParams, BodyShutdownResult, CURRENT_PROTOCOL_VERSION,
@@ -838,7 +838,7 @@ impl<T: WhatsAppTransport> BodyHandler for WhatsAppBody<T> {
         }
 
         let is_delivery_probe = params.payload.as_bytes() == b"delivery-timing-probe"
-            || params.headers.meta.get("org.monoagens.delivery_probe")
+            || params.headers.meta.get("org.monoharness.delivery_probe")
                 == Some(&MetaValue::Bool(true));
 
         let target_place = &params.places[0];
@@ -1124,7 +1124,7 @@ fn failed_result(
 #[cfg(test)]
 mod live_system_place_tests {
     use super::*;
-    use monoagens_body_sdk::{
+    use monoharness_body_sdk::{
         ActionId, ActorId, Audience, BodyHandler, CapabilityId, OpaquePayload, Waist2Headers,
     };
 
@@ -1132,7 +1132,7 @@ mod live_system_place_tests {
         let mut headers = Waist2Headers::new("idem-sys-1");
         if delivery_probe {
             headers.meta.insert(
-                "org.monoagens.delivery_probe".to_owned(),
+                "org.monoharness.delivery_probe".to_owned(),
                 MetaValue::Bool(true),
             );
         }
