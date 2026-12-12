@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "id": "whatsapp",
+  "canonical_name": "WhatsApp",
+  "fallback": ["requested", "en", "canonical_name"],
+  "locales": {
+    "en": {
+      "display_name": "WhatsApp",
+      "summary": "Talk with your agent from WhatsApp on the phone you already carry.",
+      "description": "Connects a paired WhatsApp session so people can chat with the agent in direct messages and groups, exchanging text, media, stickers, reactions and poll votes.",
+      "setup_guidance": "Pair once with QR code or phone number using the body-whatsapp pair command; the session stays on this device afterwards.",
+      "permissions": "Only paired chats can reach the agent. Unknown senders are pseudonymized until linked to a known person, and the agent never speaks in the system channel.",
+      "labels": {
+        "chat.speak": "Send Messages",
+        "chat.react": "React to Messages",
+        "chat.typing": "Typing Indicator",
+        "chat.send_media": "Send Media",
+        "chat.send_sticker": "Send Stickers",
+        "chat.send_poll": "Send Polls",
+        "chat.mark_read": "Mark as Read",
+        "chat.edit": "Edit Messages",
+        "chat.delete": "Delete Messages"
+      }
+    },
+    "id": {
+      "display_name": "WhatsApp",
+      "summary": "Ngobrol dengan agen Anda dari WhatsApp di ponsel yang sudah Anda bawa.",
+      "description": "Menghubungkan sesi WhatsApp yang sudah dipasangkan sehingga orang dapat mengobrol dengan agen di pesan pribadi dan grup, bertukar teks, media, stiker, reaksi, dan suara polling.",
+      "setup_guidance": "Pasangkan sekali dengan kode QR atau nomor telepon menggunakan perintah body-whatsapp pair; sesi tetap tersimpan di perangkat ini setelahnya.",
+      "permissions": "Hanya chat yang dipasangkan yang dapat menjangkau agen. Pengirim yang tidak dikenal disamarkan sampai terhubung dengan orang yang dikenal, dan agen tidak pernah berbicara di kanal sistem.",
+      "labels": {
+        "chat.speak": "Kirim Pesan",
+        "chat.react": "Bereaksi pada Pesan",
+        "chat.typing": "Indikator Mengetik",
+        "chat.send_media": "Kirim Media",
+        "chat.send_sticker": "Kirim Stiker",
+        "chat.send_poll": "Kirim Polling",
+        "chat.mark_read": "Tandai Sudah Dibaca",
+        "chat.edit": "Edit Pesan",
+        "chat.delete": "Hapus Pesan"
+      }
+    }
+  },
+  "technical": {
+    "binary": "body-whatsapp",
+    "waist2": "monoagens.body.v1",
+    "protocol_version": "1.0",
+    "capabilities": ["chat.speak", "chat.react", "chat.typing", "chat.send_media", "chat.send_sticker", "chat.send_poll", "chat.mark_read", "chat.edit", "chat.delete"]
+  }
+}
