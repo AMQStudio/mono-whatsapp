@@ -5,8 +5,8 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use monoagens_body_kit::EchoRegistry;
-use monoagens_body_sdk::{
+use monoharness_body_kit::EchoRegistry;
+use monoharness_body_sdk::{
     ActionId, ActorId, ApprovalResolveParams, AttachmentHandle, Audience, BlobPutResult, ChannelId,
     CorrelationId, HAct, ModalitySlot, OpaquePayload, OriginActor, PerceptEmitParams, Taint, Time,
     Waist2Headers, sha256_hex,
@@ -507,7 +507,7 @@ impl InboundTranslator {
         &self,
         inbound: &InboundMessage,
         base: &wa::Message,
-        place_str: &monoagens_body_sdk::PlaceId,
+        place_str: &monoharness_body_sdk::PlaceId,
         transport: &mut dyn WhatsAppTransport,
         blob_stager: &mut dyn BlobStager,
         attachments: &mut Vec<AttachmentHandle>,

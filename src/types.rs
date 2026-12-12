@@ -3,8 +3,8 @@
 
 use std::collections::BTreeSet;
 
-use monoagens_body_kit::capability_schema_hash;
-use monoagens_body_sdk::{
+use monoharness_body_kit::capability_schema_hash;
+use monoharness_body_sdk::{
     ActorId, BodyId, CapabilityDescriptor, CapabilityFlags, CapabilityId, PlaceId, sort_capabilities,
 };
 use serde::{Deserialize, Serialize};

@@ -15,8 +15,8 @@ use body_whatsapp::{
     RecordedOutboundAction, WhatsAppBody, WhatsAppPluginConfig, default_body_id,
     default_system_place, jid_to_actor, jid_to_place,
 };
-use monoagens_body_kit::{EchoRegistry, PersistentBodyRuntime};
-use monoagens_body_sdk::{
+use monoharness_body_kit::{EchoRegistry, PersistentBodyRuntime};
+use monoharness_body_sdk::{
     ActionCancelParams, ActionExecuteParams, ActionExecuteResult, ActionId, ActorId,
     ApprovalResolveParams, Audience, BlobPutParams, BodyDiscoverParams, BodyHandler,
     CURRENT_PROTOCOL_VERSION, CapabilityId, HAct, MetaValue, ModalitySlot, OpaquePayload,
@@ -963,7 +963,7 @@ fn runtime_enforces_idempotency_crash_journal_isolation_errors_and_blobs() {
     probe
         .headers
         .meta
-        .insert("org.monoagens.delivery_probe".to_owned(), MetaValue::Bool(true));
+        .insert("org.monoharness.delivery_probe".to_owned(), MetaValue::Bool(true));
     let probe_res = body2.execute(probe).unwrap();
     let detail: Value = serde_json::from_str(probe_res.receipt.unwrap().detail.as_deref().unwrap()).unwrap();
     assert_eq!(detail["d_art_ms"], 0);
@@ -1057,9 +1057,9 @@ deny_emojis = ["🛑", "🚫"]
     assert_eq!(cfg2.approve_emojis, vec!["🚀", "🆗"]);
     assert_eq!(cfg2.deny_emojis, vec!["🛑", "🚫"]);
 
-    // 3. End-to-end binary launch with MONOAGENS_PLUGIN_CONFIG & MONOAGENS_PLUGIN_STATE_DIR:
+    // 3. End-to-end binary launch with MONOHARNESS_PLUGIN_CONFIG & MONOHARNESS_PLUGIN_STATE_DIR:
     //    - auto-generates config file on first run
-    //    - honors MONOAGENS_PLUGIN_STATE_DIR for PersistentBodyRuntime state file
+    //    - honors MONOHARNESS_PLUGIN_STATE_DIR for PersistentBodyRuntime state file
     //    - stdout remains strictly NDJSON Waist-2 frames only
     let bin_cfg_path = dir.path().join("env-run").join("whatsapp.toml");
     let discover_req = Waist2Request::new(
@@ -1071,8 +1071,8 @@ deny_emojis = ["🛑", "🚫"]
         },
     );
     let mut child = Command::new(env!("CARGO_BIN_EXE_body-whatsapp"))
-        .env("MONOAGENS_PLUGIN_CONFIG", &bin_cfg_path)
-        .env("MONOAGENS_PLUGIN_STATE_DIR", &state_dir)
+        .env("MONOHARNESS_PLUGIN_CONFIG", &bin_cfg_path)
+        .env("MONOHARNESS_PLUGIN_STATE_DIR", &state_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1587,8 +1587,8 @@ fn status_json_reports_needs_pairing_without_a_session_and_opens_no_network() {
     let state_dir = dir.path().join("state");
     std::fs::create_dir_all(&state_dir).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_body-whatsapp"))
-        .env("MONOAGENS_PLUGIN_STATE_DIR", &state_dir)
-        .env_remove("MONOAGENS_PLUGIN_CONFIG")
+        .env("MONOHARNESS_PLUGIN_STATE_DIR", &state_dir)
+        .env_remove("MONOHARNESS_PLUGIN_CONFIG")
         .args(["status", "--json"])
         .output()
         .expect("run status");

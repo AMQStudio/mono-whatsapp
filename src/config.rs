@@ -5,7 +5,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use monoagens_body_kit::load_state_dir_from_env;
+use monoharness_body_kit::load_state_dir_from_env;
 use serde::{Deserialize, Serialize};
 
 /// Current schema version for `whatsapp.toml`.
@@ -13,9 +13,9 @@ pub const CONFIG_VERSION: u32 = 1;
 /// Default clock-skew grace window (in seconds) before boot timestamp.
 pub const DEFAULT_HISTORY_GRACE_SECS: u64 = 15;
 /// Environment variable injected by Gateway pointing to `<config_dir>/plugins/whatsapp.toml`.
-pub const ENV_PLUGIN_CONFIG: &str = "MONOAGENS_PLUGIN_CONFIG";
+pub const ENV_PLUGIN_CONFIG: &str = "MONOHARNESS_PLUGIN_CONFIG";
 /// Environment variable injected by Gateway pointing to `<data_dir>/plugins/whatsapp`.
-pub const ENV_PLUGIN_STATE_DIR: &str = "MONOAGENS_PLUGIN_STATE_DIR";
+pub const ENV_PLUGIN_STATE_DIR: &str = "MONOHARNESS_PLUGIN_STATE_DIR";
 
 /// Self-managed plugin settings owned by `body-whatsapp` (`plugins/whatsapp.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,9 +75,9 @@ impl Default for WhatsAppPluginConfig {
 }
 
 impl WhatsAppPluginConfig {
-    /// Loads plugin configuration from `MONOAGENS_PLUGIN_CONFIG` if set and non-empty.
+    /// Loads plugin configuration from `MONOHARNESS_PLUGIN_CONFIG` if set and non-empty.
     ///
-    /// - If `MONOAGENS_PLUGIN_CONFIG` is unset or empty, returns `Self::default()` without
+    /// - If `MONOHARNESS_PLUGIN_CONFIG` is unset or empty, returns `Self::default()` without
     ///   touching the filesystem (preserving clean conformance runs).
     /// - If the file does not exist, creates parent directories, writes a commented default
     ///   `whatsapp.toml`, and returns `Self::default()`.
@@ -139,8 +139,8 @@ impl WhatsAppPluginConfig {
             "# Generated automatically on first run. Restart body-whatsapp after editing.\n\n",
             "version = 1\n\n",
             "# Optional override for the WhatsApp SQLite session database path.\n",
-            "# Defaults to $MONOAGENS_PLUGIN_STATE_DIR/session.db if set,\n",
-            "# otherwise $XDG_DATA_HOME/monoagens/whatsapp/session.db (~/.local/share/monoagens/whatsapp/session.db).\n",
+            "# Defaults to $MONOHARNESS_PLUGIN_STATE_DIR/session.db if set,\n",
+            "# otherwise $XDG_DATA_HOME/monoharness/whatsapp/session.db (~/.local/share/monoharness/whatsapp/session.db).\n",
             "# db_path = \"/path/to/session.db\"\n\n",
             "# Send composing/paused chatstate indicators around chat.speak delivery.\n",
             "auto_typing_on_speak = true\n\n",
@@ -157,7 +157,7 @@ impl WhatsAppPluginConfig {
     }
 
     /// Resolves the SQLite `session.db` path honoring `self.db_path`,
-    /// `MONOAGENS_PLUGIN_STATE_DIR`, `XDG_DATA_HOME`, and `~/.local/share`.
+    /// `MONOHARNESS_PLUGIN_STATE_DIR`, `XDG_DATA_HOME`, and `~/.local/share`.
     #[must_use]
     pub fn resolve_db_path(&self) -> PathBuf {
         if let Some(custom) = self.db_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -218,8 +218,8 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// Resolves the Waist-2 persistence directory, checking `MONOAGENS_PLUGIN_STATE_DIR`
-/// before falling back to `MONOAGENS_BODY_STATE_DIR`.
+/// Resolves the Waist-2 persistence directory, checking `MONOHARNESS_PLUGIN_STATE_DIR`
+/// before falling back to `MONOHARNESS_BODY_STATE_DIR`.
 #[must_use]
 pub fn resolve_state_dir_from_env() -> Option<PathBuf> {
     if let Some(dir) = env::var_os(ENV_PLUGIN_STATE_DIR).filter(|v| !v.is_empty()) {
@@ -229,7 +229,7 @@ pub fn resolve_state_dir_from_env() -> Option<PathBuf> {
 }
 
 /// Resolves the default WhatsApp SQLite `session.db` path, checking
-/// `MONOAGENS_PLUGIN_STATE_DIR` first, then `XDG_DATA_HOME`, then `~/.local/share`.
+/// `MONOHARNESS_PLUGIN_STATE_DIR` first, then `XDG_DATA_HOME`, then `~/.local/share`.
 #[must_use]
 pub fn default_session_db_path() -> PathBuf {
     if let Some(plugin_state_dir) = env::var_os(ENV_PLUGIN_STATE_DIR).filter(|v| !v.is_empty()) {
@@ -244,5 +244,5 @@ pub fn default_session_db_path() -> PathBuf {
                 .map(|h| PathBuf::from(h).join(".local/share"))
         })
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("monoagens/whatsapp/session.db")
+    base.join("monoharness/whatsapp/session.db")
 }
