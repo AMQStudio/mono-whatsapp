@@ -28,3 +28,17 @@ whatsapp-rust = { version = "0.7.0", default-features = false, features = ["sqli
 
 [dev-dependencies]
 tempfile = "3"
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = true
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+incremental = false
+
+[profile.debugging]
+inherits = "dev"
+debug = true

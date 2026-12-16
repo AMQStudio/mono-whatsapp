@@ -140,5 +140,23 @@
     "waist2": "monoharness.body.v1",
     "protocol_version": "1.0",
     "capabilities": ["chat.speak", "chat.react", "chat.typing", "chat.send_media", "chat.send_sticker", "chat.send_poll", "chat.mark_read", "chat.edit", "chat.delete"]
+  },
+  "capability_meta": {
+    "chat.speak": {
+      "activity_label_i18n": { "en": "Sending WhatsApp message", "id": "Mengirim pesan WhatsApp" },
+      "completed_label_i18n": { "en": "Sent WhatsApp message", "id": "Mengirim pesan WhatsApp" }
+    },
+    "chat.send_media": {
+      "activity_label_i18n": { "en": "Sending WhatsApp media", "id": "Mengirim media WhatsApp" },
+      "completed_label_i18n": { "en": "Sent WhatsApp media", "id": "Mengirim media WhatsApp" }
+    },
+    "chat.send_poll": {
+      "activity_label_i18n": { "en": "Sending WhatsApp poll", "id": "Mengirim polling WhatsApp" },
+      "completed_label_i18n": { "en": "Sent WhatsApp poll", "id": "Mengirim polling WhatsApp" }
+    },
+    "chat.react": {
+      "activity_label_i18n": { "en": "Reacting on WhatsApp", "id": "Memberi reaksi di WhatsApp" },
+      "completed_label_i18n": { "en": "Reacted on WhatsApp", "id": "Memberi reaksi di WhatsApp" }
+    }
   }
 }
