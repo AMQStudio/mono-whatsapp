@@ -28,6 +28,7 @@ Pairing (interactive, unchanged):
 
 - Config file: `MONOHARNESS_PLUGIN_CONFIG` (auto-generates a commented default `whatsapp.toml`; `auto_mark_read` defaults to `true`).
 - State/session: `MONOHARNESS_PLUGIN_STATE_DIR` (fallback `MONOHARNESS_BODY_STATE_DIR` via `monoharness-body-kit`); SQLite session at `$MONOHARNESS_PLUGIN_STATE_DIR/session.db` unless overridden in config.
+- Capability metadata (`kind`, `spill`, `label`) is declared in `mono.plugin.toml`.
 
 ## Conformance
 

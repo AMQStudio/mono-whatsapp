@@ -40,3 +40,57 @@ fn metadata_contract_en_and_id_present() {
     assert_eq!(m["locales"]["en"]["display_name"], "WhatsApp");
     assert_eq!(m["locales"]["id"]["display_name"], "WhatsApp");
 }
+
+#[test]
+fn mono_plugin_manifest_matches_advertised_capabilities() {
+    use std::collections::BTreeSet;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_text =
+        std::fs::read_to_string(root.join("mono.plugin.toml")).expect("mono.plugin.toml present");
+    let doc: toml::Value = toml::from_str(&manifest_text).expect("mono.plugin.toml parses");
+
+    let manifest_caps = doc["contributes"]["capabilities"]
+        .as_table()
+        .expect("contributes.capabilities table");
+
+    let advertised_ids: BTreeSet<String> =
+        body_whatsapp::build_whatsapp_capabilities(&[body_whatsapp::default_system_place()])
+            .into_iter()
+            .map(|c| c.id.as_str().to_owned())
+            .collect();
+    let manifest_ids: BTreeSet<String> = manifest_caps.keys().cloned().collect();
+    assert_eq!(
+        manifest_ids, advertised_ids,
+        "mono.plugin.toml capability ids must match advertised descriptors"
+    );
+
+    for (cap_id, value) in manifest_caps {
+        let entry = value
+            .as_table()
+            .unwrap_or_else(|| panic!("{cap_id} entry must be a table"));
+        for key in entry.keys() {
+            assert!(
+                matches!(key.as_str(), "kind" | "spill" | "label"),
+                "unknown key '{key}' in capability metadata for {cap_id}"
+            );
+        }
+        let kind = entry
+            .get("kind")
+            .and_then(toml::Value::as_str)
+            .unwrap_or_else(|| panic!("missing string kind for {cap_id}"));
+        assert!(
+            matches!(kind, "read" | "write" | "exec" | "network"),
+            "invalid kind '{kind}' for {cap_id}"
+        );
+        assert!(
+            entry.get("spill").and_then(toml::Value::as_bool).is_some(),
+            "missing boolean spill for {cap_id}"
+        );
+        let label = entry
+            .get("label")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("");
+        assert!(!label.trim().is_empty(), "empty label for {cap_id}");
+    }
+}
