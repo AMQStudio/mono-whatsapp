@@ -7,8 +7,7 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 fn metadata() -> Value {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugin-metadata.json");
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugin-metadata.json");
     let text = std::fs::read_to_string(&path).expect("plugin-metadata.json present");
     serde_json::from_str(&text).expect("plugin-metadata.json parses")
 }
@@ -24,10 +23,19 @@ fn metadata_contract_en_and_id_present() {
     let visual: monoharness_body_kit::PluginVisualMetadata =
         serde_json::from_value(m.clone()).expect("PluginVisualMetadata parses");
     assert!(!visual.config_schema.is_empty(), "config_schema non-empty");
-    assert_eq!(m["fallback"], serde_json::json!(["requested", "en", "canonical_name"]));
+    assert_eq!(
+        m["fallback"],
+        serde_json::json!(["requested", "en", "canonical_name"])
+    );
     for locale in ["en", "id"] {
         let loc = &m["locales"][locale];
-        for field in ["display_name", "summary", "description", "setup_guidance", "permissions"] {
+        for field in [
+            "display_name",
+            "summary",
+            "description",
+            "setup_guidance",
+            "permissions",
+        ] {
             let v = loc[field].as_str().unwrap_or_default();
             assert!(!v.trim().is_empty(), "{locale}.{field} must be non-empty");
         }
@@ -71,7 +79,10 @@ fn mono_plugin_manifest_matches_advertised_capabilities() {
             .unwrap_or_else(|| panic!("{cap_id} entry must be a table"));
         for key in entry.keys() {
             assert!(
-                matches!(key.as_str(), "kind" | "spill" | "label"),
+                matches!(
+                    key.as_str(),
+                    "kind" | "spill" | "label" | "subject" | "activity"
+                ),
                 "unknown key '{key}' in capability metadata for {cap_id}"
             );
         }
@@ -92,5 +103,24 @@ fn mono_plugin_manifest_matches_advertised_capabilities() {
             .and_then(toml::Value::as_str)
             .unwrap_or("");
         assert!(!label.trim().is_empty(), "empty label for {cap_id}");
+        // Texts of the step in English and Indonesian; what `{subject}` stands for is named beside them.
+        for locale in ["en", "id"] {
+            for state in ["running", "done"] {
+                let text = entry
+                    .get("activity")
+                    .and_then(|a| a.get(locale))
+                    .and_then(|a| a.get(state))
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or("");
+                assert!(
+                    !text.trim().is_empty(),
+                    "missing {locale} {state} text for {cap_id}"
+                );
+                assert!(
+                    !text.contains("{subject}") || entry.get("subject").is_some(),
+                    "{cap_id} uses {{subject}} without naming it"
+                );
+            }
+        }
     }
 }
