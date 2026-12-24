@@ -13,14 +13,15 @@ pub mod types;
 
 pub use body::{BlobLookup, MemoryBlobLookup, UnreadMessage, WhatsAppBody};
 pub use config::{
-    DEFAULT_HISTORY_DAYS, DEFAULT_HISTORY_PER_CHAT, OFFLINE_HISTORY_THRESHOLD_MS,
+    DEFAULT_HISTORY_DAYS, DEFAULT_HISTORY_ENABLED, OFFLINE_HISTORY_THRESHOLD_MS,
     WhatsAppPluginConfig, default_session_db_path, resolve_state_dir_from_env,
 };
 pub use inbound::{
-    BlobStager, CachedPoll, GroupAudienceCache, InboundAction, InboundTranslator, MemoryBlobStager,
-    PendingApprovalBinding, PendingApprovalPromptMap, PollSecretCache,
+    BlobStager, CachedPoll, GroupAudienceCache, HistorySyncBatch, InboundAction, InboundTranslator,
+    MemoryBlobStager, OldestChatMessage, PendingApprovalBinding, PendingApprovalPromptMap,
+    PollSecretCache,
 };
-pub use seen::{EMITTED_LOG_FILENAME, EmittedLog};
+pub use seen::{EMITTED_LOG_FILENAME, EmittedLog, ON_DEMAND_LOG_FILENAME, OnDemandLog};
 pub use transport::{
     ChannelInfo, ChannelMessage, GroupSummary, Guarded, LiveWhatsAppTransport,
     OfflineWhatsAppTransport, PreparedMedia, PreparedSticker, READ_ONLY, RecordedOutboundAction,
@@ -33,6 +34,6 @@ pub use types::{
     EditRequest, INLINE_ATTACHMENT_CAP_BYTES, MarkReadRequest, MediaAttachmentInput, MediaKind,
     PRE_BOOT_GRACE_MS, ReactRequest, SendMediaRequest, SendPollRequest, SendStickerRequest,
     SpeakRequest, TypingRequest, bare_jid_string, build_whatsapp_capabilities, chat_kind_for_jid,
-    default_body_id, default_system_place, is_owned_whatsapp_place, jid_to_actor, jid_to_place,
-    normalize_declared_places, parse_user_jid, place_to_jid,
+    default_body_id, default_system_place, is_owned_whatsapp_place, is_status_broadcast,
+    jid_to_actor, jid_to_place, normalize_declared_places, parse_user_jid, place_to_jid,
 };

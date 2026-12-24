@@ -81,6 +81,12 @@ pub fn chat_kind_for_jid(jid: &Jid) -> &'static str {
     }
 }
 
+/// Returns `true` when `jid` is WhatsApp's status/stories broadcast feed (never emitted).
+#[must_use]
+pub fn is_status_broadcast(jid: &Jid) -> bool {
+    bare_jid_string(jid).eq_ignore_ascii_case("status@broadcast")
+}
+
 /// Converts a WhatsApp sender [`Jid`] into a normalized Waist-2 [`ActorId`] (`wa:user:<bare_jid>`).
 #[must_use]
 pub fn jid_to_actor(jid: &Jid) -> ActorId {

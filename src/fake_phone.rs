@@ -72,7 +72,7 @@ use crate::types::bare_jid_string;
 
 pub const ENV_ADDRESS: &str = "WHATSAPP_FAKE_PHONE";
 
-type Groups = Arc<Mutex<HashMap<String, (String, Vec<Jid>)>>>;
+type Groups = Arc<Mutex<HashMap<String, (String, Vec<Jid>, bool, Vec<Jid>)>>>;
 type Channels = Arc<Mutex<HashMap<String, String>>>;
 type MediaStore = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
@@ -162,11 +162,14 @@ impl PhoneLine {
             } else if let Some(id) = text("group") {
                 let members = v["members"].as_array().into_iter().flatten();
                 let members = members.filter_map(|m| m.as_str()?.parse().ok()).collect();
+                let admins = v["admins"].as_array().into_iter().flatten();
+                let admins = admins.filter_map(|m| m.as_str()?.parse().ok()).collect();
+                let is_announcement = v["announcement"] == true;
                 let title = text("title").unwrap_or_default();
                 self.groups
                     .lock()
                     .expect("groups")
-                    .insert(id, (title, members));
+                    .insert(id, (title, members, is_announcement, admins));
             } else if let Some(id) = text("channel") {
                 let jid: Jid = id.parse().ok()?;
                 let title = text("title").unwrap_or_default();
@@ -702,17 +705,41 @@ impl WhatsAppTransport for FakePhone {
     }
 
     fn get_participating_groups(&mut self) -> Result<Vec<GroupSummary>, String> {
+        let own = self.own.as_ref().map(|j| bare_jid_string(&j.to_non_ad()));
         let groups = self.groups.lock().expect("groups");
         Ok(groups
             .iter()
-            .filter_map(|(id, (title, members))| {
+            .filter_map(|(id, (title, members, is_announcement, admins))| {
+                let own_is_admin = own
+                    .as_deref()
+                    .is_some_and(|o| admins.iter().any(|a| bare_jid_string(&a.to_non_ad()) == o));
                 Some(GroupSummary {
                     jid: id.parse().ok()?,
                     title: title.clone(),
                     participants: members.clone(),
+                    is_announcement: *is_announcement,
+                    own_is_admin,
                 })
             })
             .collect())
+    }
+
+    fn fetch_message_history(
+        &mut self,
+        chat: &Jid,
+        oldest_msg_id: &str,
+        oldest_msg_from_me: bool,
+        oldest_msg_timestamp_ms: i64,
+        count: i32,
+    ) -> Result<String, String> {
+        self.send(json!({
+            "op": "fetch_history",
+            "chat": bare_jid_string(chat),
+            "oldest_id": oldest_msg_id,
+            "oldest_from_me": oldest_msg_from_me,
+            "oldest_at_ms": oldest_msg_timestamp_ms,
+            "count": count,
+        }))
     }
 
     fn list_channels(&mut self) -> Result<Vec<ChannelInfo>, String> {

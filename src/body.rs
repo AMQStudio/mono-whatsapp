@@ -87,6 +87,8 @@ const UNREAD_PER_PLACE: usize = 100;
 pub struct WhatsAppBody<T: WhatsAppTransport = OfflineWhatsAppTransport> {
     body_id: BodyId,
     declared_places: BTreeSet<PlaceId>,
+    /// Announcement groups where the own account is not an admin (read-only).
+    read_only_groups: HashSet<PlaceId>,
     bubble_cap: usize,
     thresholds: HonestCueThresholds,
     config: WhatsAppPluginConfig,
@@ -120,6 +122,7 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
             declared_places: normalize_declared_places(std::iter::empty())
                 .into_iter()
                 .collect(),
+            read_only_groups: HashSet::new(),
             bubble_cap: DEFAULT_BUBBLE_CAP,
             thresholds: HonestCueThresholds::default(),
             config: WhatsAppPluginConfig::default(),
@@ -166,8 +169,19 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
 
     /// Registers an owned WhatsApp place so `body/discover` lists it deterministically.
     pub fn register_place(&mut self, place: PlaceId) {
-        if is_owned_whatsapp_place(&place) {
+        if is_owned_whatsapp_place(&place) && !self.read_only_groups.contains(&place) {
             self.declared_places.insert(place);
+        }
+    }
+
+    /// Marks whether sending is allowed in an announcement group.
+    /// When `can_send` is `false`, the place is removed from `body/discover` and sends are refused.
+    pub fn set_group_write_access(&mut self, place: &PlaceId, can_send: bool) {
+        if can_send {
+            self.read_only_groups.remove(place);
+        } else {
+            self.declared_places.remove(place);
+            self.read_only_groups.insert(place.clone());
         }
     }
 
@@ -1007,6 +1021,14 @@ impl<T: WhatsAppTransport> BodyHandler for WhatsAppBody<T> {
                 == Some(&MetaValue::Bool(true));
 
         let target_place = &params.places[0];
+        if self.read_only_groups.contains(target_place) {
+            return Ok(refused_result(
+                &params,
+                "ERR_READ_ONLY_GROUP",
+                "only admins can send messages in this announcement group",
+                self.clock_now_ms,
+            ));
+        }
         if target_place.as_str() == DEFAULT_SYSTEM_PLACE {
             if is_delivery_probe {
                 return Ok(done_result(
