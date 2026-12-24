@@ -11,9 +11,9 @@ use body_whatsapp::{
     CAP_CHAT_SEND_MEDIA, CAP_CHAT_SEND_POLL, CAP_CHAT_SEND_STICKER, CAP_CHAT_SPEAK,
     CAP_CHAT_TYPING, DEFAULT_BUBBLE_CAP, DEFAULT_SYSTEM_PLACE, INLINE_ATTACHMENT_CAP_BYTES,
     InboundAction, InboundTranslator, MediaKind, MemoryBlobLookup, MemoryBlobStager,
-    OfflineWhatsAppTransport, PendingApprovalBinding, PendingApprovalPromptMap,
-    RecordedOutboundAction, WhatsAppBody, WhatsAppPluginConfig, default_body_id,
-    default_system_place, jid_to_actor, jid_to_place,
+    OfflineWhatsAppTransport, PendingApprovalBinding, PendingApprovalPromptMap, READ_ONLY,
+    RecordedOutboundAction, WhatsAppBody, WhatsAppPluginConfig, WhatsAppTransport as _,
+    default_body_id, default_system_place, jid_to_actor, jid_to_place,
 };
 use monoharness_body_kit::{EchoRegistry, PersistentBodyRuntime};
 use monoharness_body_sdk::{
@@ -31,7 +31,7 @@ use whatsapp_rust::wacore::poll::{compute_option_hash, encrypt_poll_vote_with_se
 use whatsapp_rust::wacore::types::events::InboundMessage;
 use whatsapp_rust::wacore::types::message::{MessageInfo, MessageSource};
 use whatsapp_rust::waproto::whatsapp as wa;
-use whatsapp_rust::{Jid, buffa};
+use whatsapp_rust::{ChatStateType, Jid, buffa};
 
 fn exec_params(action_id: &str, cap: &str, place: &str, payload: Vec<u8>) -> ActionExecuteParams {
     ActionExecuteParams {
@@ -1775,4 +1775,72 @@ fn inbound_sets_addressees_and_audience_for_dm_ambient_group_reply_and_mention()
         }
         other => panic!("expected PerceptEmit, got {other:?}"),
     }
+}
+
+#[test]
+fn a_read_only_number_is_read_and_nothing_leaves_it() {
+    let config = WhatsAppPluginConfig {
+        read_only: true,
+        ..Default::default()
+    };
+    let mut phone = OfflineWhatsAppTransport::new();
+    phone
+        .group_titles
+        .insert("123@g.us".to_owned(), "Kelas A".to_owned());
+    let mut body = WhatsAppBody::new(default_body_id(), phone).with_config(config);
+
+    let found = body
+        .discover(BodyDiscoverParams {
+            headers: Waist2Headers::new("disc"),
+            body_id: None,
+        })
+        .unwrap();
+    assert!(found.capabilities.is_empty(), "nothing is offered to do");
+
+    // Also what gets past that is stopped at the only way out.
+    let chat: Jid = "123@g.us".parse().unwrap();
+    let out = body.transport_mut();
+    assert_eq!(out.send_text(&chat, "hi", None), Err(READ_ONLY.to_owned()));
+    assert!(
+        out.send_reaction(&chat, wa::MessageKey::default(), "👍")
+            .is_err()
+    );
+    assert!(out.send_chatstate(&chat, ChatStateType::Composing).is_err());
+    assert!(out.mark_read(&chat, None, &["m".to_owned()]).is_err());
+    assert!(out.edit_message(&chat, "m", "x").is_err());
+    assert!(out.revoke_message(&chat, "m", None).is_err());
+    assert!(out.send_media(&chat, &[]).is_err());
+    assert!(out.send_poll(&chat, "?", &[], 1).is_err());
+
+    let mut translator = InboundTranslator::new(1_000).with_read_only(true);
+    let text = wa::Message {
+        conversation: Some("Tugas bab 2 dikumpulkan Senin".to_owned()),
+        ..Default::default()
+    };
+    for (chat, group) in [("123@g.us", true), ("628111@s.whatsapp.net", false)] {
+        let message = inbound_msg(
+            "m1",
+            chat,
+            "628111@s.whatsapp.net",
+            group,
+            false,
+            2_000,
+            text.clone(),
+        );
+        let (transport, echo, _) = body.inbound_context_mut();
+        let percept = translator
+            .translate_inbound(
+                &message,
+                transport,
+                echo,
+                &mut MemoryBlobStager::default(),
+                "k",
+            )
+            .unwrap();
+        assert!(percept.addressees.is_empty(), "nobody is asked to answer");
+        let payload: serde_json::Value =
+            serde_json::from_slice(percept.payload.as_bytes()).unwrap();
+        assert_eq!(payload["chat_title"].as_str(), group.then_some("Kelas A"));
+    }
+    assert!(body.transport().recorded.is_empty());
 }

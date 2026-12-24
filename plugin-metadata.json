@@ -7,6 +7,21 @@
   "assistant_scope": "per_assistant",
   "config_schema": [
     {
+      "key": "read_only",
+      "type": "boolean",
+      "label": {
+        "en": "Read Only",
+        "id": "Hanya Baca"
+      },
+      "description": {
+        "en": "The assistant reads this number and never writes from it: no replies, reactions, typing sign or read receipts. Use it for a personal number.",
+        "id": "Asisten membaca nomor ini dan tidak pernah menulis darinya: tanpa balasan, reaksi, tanda mengetik, atau tanda dibaca. Pakai untuk nomor pribadi."
+      },
+      "default": false,
+      "required": false,
+      "secret": false
+    },
+    {
       "key": "db_path",
       "type": "string",
       "label": {

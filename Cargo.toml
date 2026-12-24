@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "body-whatsapp"
 path = "src/main.rs"
 
+[features]
+# Tests drive a phone at the end of a local socket. Never part of a release.
+fake-phone = []
+
 [dependencies]
 base64 = "0.22"
 crossterm = "0.29"

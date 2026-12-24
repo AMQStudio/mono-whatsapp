@@ -403,6 +403,10 @@ async fn run_pair_command(
     if fresh {
         remove_sqlite_files(&db_path)?;
     }
+    #[cfg(feature = "fake-phone")]
+    if let Ok(address) = env::var(body_whatsapp::fake_phone::ENV_ADDRESS) {
+        return pair_fake_phone(&address, &db_path, phone).await;
+    }
     let existed_before_pair = db_path.exists();
 
     let db_str = db_path
@@ -849,12 +853,101 @@ impl BlobStager for StdioBlobStager {
     }
 }
 
+/// The same as [`run_live_stdio`], with a phone at a local address in place of WhatsApp's servers.
+#[cfg(feature = "fake-phone")]
+async fn run_with_fake_phone(
+    address: &str,
+    db_path: &Path,
+    body_id: String,
+    config: WhatsAppPluginConfig,
+) -> Result<(), String> {
+    use body_whatsapp::fake_phone::{FromPhone, call};
+    let db = db_path.to_str().ok_or("non-UTF8 db path")?;
+    let store = SqliteStore::new(db).await.map_err(|e| e.to_string())?;
+    let device = store.load_device_data_for_device(1).await;
+    let own = device.map_err(|e| e.to_string())?.and_then(|d| d.pn);
+    let hello = serde_json::json!({ "op": "serve", "own": own.as_ref().map(ToString::to_string) });
+    let (phone, mut line) = call(address, &hello, own)?;
+    let (tx, rx) = mpsc::channel::<Arc<Event>>(256);
+    std::thread::spawn(move || {
+        while let Some(happened) = line.next() {
+            let event = match happened {
+                FromPhone::Message(m) => Event::Messages(
+                    whatsapp_rust::types::events::MessageBatch::builder()
+                        .messages(vec![*m].into())
+                        .origin(whatsapp_rust::types::events::BatchOrigin::Live)
+                        .build(),
+                ),
+                _ => continue,
+            };
+            if tx.blocking_send(Arc::new(event)).is_err() {
+                break;
+            }
+        }
+    });
+    serve(phone, rx, now_epoch_ms(), body_id, config).await
+}
+
+/// Links the phone at a local address, with the same steps on the gateway's screen.
+#[cfg(feature = "fake-phone")]
+async fn pair_fake_phone(
+    address: &str,
+    db_path: &Path,
+    phone: Option<String>,
+) -> Result<PairOutcome, String> {
+    use body_whatsapp::fake_phone::{FromPhone, call};
+    let say = |v: Value| emit_pair_json(v);
+    say(
+        serde_json::json!({ "event": "live_status", "message": "Connecting to WhatsApp to request pairing code…", "progress_pct": 15 }),
+    );
+    let (_phone, mut line) = call(
+        address,
+        &serde_json::json!({ "op": "pair", "phone": phone }),
+        None,
+    )?;
+    while let Some(happened) = line.next() {
+        match happened {
+            FromPhone::Qr(code) => say(
+                serde_json::json!({ "event": "qr_or_code", "qr_data": code, "expires_in_secs": 60 }),
+            ),
+            FromPhone::Code(code) => say(
+                serde_json::json!({ "event": "qr_or_code", "code": code, "expires_in_secs": 180 }),
+            ),
+            FromPhone::Linked(own) => {
+                say(
+                    serde_json::json!({ "event": "live_status", "message": "Device linked! Completing handshake & saving session…", "progress_pct": 85 }),
+                );
+                ensure_parent_dir(db_path)?;
+                let db = db_path.to_str().ok_or("non-UTF8 db path")?;
+                let store = SqliteStore::new(db).await.map_err(|e| e.to_string())?;
+                let id = store.create_new_device().await.map_err(|e| e.to_string())?;
+                let device = store.load_device_data_for_device(id).await;
+                let mut device = device.map_err(|e| e.to_string())?.ok_or("no device")?;
+                device.pn = Some(own);
+                let saved = store.save_device_data_for_device(1, &device).await;
+                saved.map_err(|e| e.to_string())?;
+                say(
+                    serde_json::json!({ "event": "completed", "summary": "WhatsApp device linked and session saved" }),
+                );
+                return Ok(PairOutcome::Connected);
+            }
+            _ => {}
+        }
+    }
+    say(serde_json::json!({ "event": "failed", "error": "Pairing timed out" }));
+    Ok(PairOutcome::TimedOut)
+}
+
 async fn run_live_stdio(
     db_path: PathBuf,
     body_id: String,
     config: WhatsAppPluginConfig,
 ) -> Result<(), String> {
     ensure_parent_dir(&db_path)?;
+    #[cfg(feature = "fake-phone")]
+    if let Ok(address) = env::var(body_whatsapp::fake_phone::ENV_ADDRESS) {
+        return run_with_fake_phone(&address, &db_path, body_id, config).await;
+    }
     let db_str = db_path
         .to_str()
         .ok_or_else(|| format!("non-UTF8 db path: {}", db_path.display()))?;
@@ -863,7 +956,7 @@ async fn run_live_stdio(
         .map_err(|e| format!("failed to open WhatsApp SQLite store '{db_str}': {e}"))?;
 
     let boot_ts_ms = now_epoch_ms();
-    let (wa_event_tx, mut wa_event_rx) = mpsc::channel::<Arc<Event>>(256);
+    let (wa_event_tx, wa_event_rx) = mpsc::channel::<Arc<Event>>(256);
 
     let bot = Bot::builder()
         .with_backend(store)
@@ -892,12 +985,26 @@ async fn run_live_stdio(
         .map_err(|e| format!("failed to build WhatsApp bot: {e}"))?;
 
     let bot_handle = bot.spawn();
-    let rt_handle = tokio::runtime::Handle::current();
-    let transport = LiveWhatsAppTransport::new(bot_handle.client(), rt_handle.clone());
+    let transport =
+        LiveWhatsAppTransport::new(bot_handle.client(), tokio::runtime::Handle::current());
+    serve(transport, wa_event_rx, boot_ts_ms, body_id, config).await?;
+    bot_handle.shutdown().await;
+    Ok(())
+}
 
+/// Carries messages between WhatsApp and the gateway until the gateway closes the line.
+async fn serve<T: WhatsAppTransport + Send + 'static>(
+    transport: T,
+    mut wa_event_rx: mpsc::Receiver<Arc<Event>>,
+    boot_ts_ms: u64,
+    body_id: String,
+    config: WhatsAppPluginConfig,
+) -> Result<(), String> {
+    let rt_handle = tokio::runtime::Handle::current();
     let blob_lookup = MemoryBlobLookup::default();
     let grace_ms = config.history_grace_secs.saturating_mul(1_000);
-    let auto_mark_read = config.auto_mark_read;
+    let auto_mark_read = config.auto_mark_read && !config.read_only;
+    let read_only = config.read_only;
     let body = Arc::new(Mutex::new(
         WhatsAppBody::new(BodyId::new(body_id), transport)
             .with_live_mode(true)
@@ -971,7 +1078,9 @@ async fn run_live_stdio(
     let ev_outbound = Arc::clone(&outbound_builder);
     let ev_rt = rt_handle.clone();
     let event_worker = tokio::task::spawn_blocking(move || {
-        let mut translator = InboundTranslator::new(boot_ts_ms).with_grace_ms(grace_ms);
+        let mut translator = InboundTranslator::new(boot_ts_ms)
+            .with_grace_ms(grace_ms)
+            .with_read_only(read_only);
         let mut stager = StdioBlobStager {
             rt: ev_rt,
             outbound: Arc::clone(&ev_outbound),
@@ -1105,7 +1214,6 @@ async fn run_live_stdio(
 
     drop(rpc_tx);
     drop(stdout_tx);
-    bot_handle.shutdown().await;
     let _ = rpc_worker.await;
     let _ = event_worker.await;
     let _ = stdout_task.await;

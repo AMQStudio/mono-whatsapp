@@ -27,7 +27,7 @@ use crate::inbound::{
     CachedPoll, PendingApprovalBinding, PendingApprovalPromptMap, PollSecretCache,
 };
 use crate::transport::{
-    OfflineWhatsAppTransport, PreparedMedia, PreparedSticker, WhatsAppTransport,
+    Guarded, OfflineWhatsAppTransport, PreparedMedia, PreparedSticker, WhatsAppTransport,
 };
 use crate::types::{
     ApprovalPromptRequest, CAP_APPROVAL_PROMPT, CAP_CHAT_DELETE, CAP_CHAT_EDIT, CAP_CHAT_MARK_READ,
@@ -78,7 +78,7 @@ pub struct WhatsAppBody<T: WhatsAppTransport = OfflineWhatsAppTransport> {
     bubble_cap: usize,
     thresholds: HonestCueThresholds,
     config: WhatsAppPluginConfig,
-    transport: T,
+    transport: Guarded<T>,
     echo_registry: EchoRegistry,
     poll_secrets: PollSecretCache,
     pending_approvals: PendingApprovalPromptMap,
@@ -109,7 +109,7 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
             bubble_cap: DEFAULT_BUBBLE_CAP,
             thresholds: HonestCueThresholds::default(),
             config: WhatsAppPluginConfig::default(),
-            transport,
+            transport: Guarded::new(transport),
             echo_registry: EchoRegistry::default(),
             poll_secrets: PollSecretCache::default(),
             pending_approvals: PendingApprovalPromptMap::default(),
@@ -131,6 +131,7 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
     /// Configures plugin settings loaded from `whatsapp.toml`.
     #[must_use]
     pub fn with_config(mut self, config: WhatsAppPluginConfig) -> Self {
+        self.transport.set_read_only(config.read_only);
         self.config = config;
         self
     }
@@ -158,11 +159,11 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
     /// Borrows the underlying transport.
     #[must_use]
     pub fn transport(&self) -> &T {
-        &self.transport
+        self.transport.inner()
     }
 
     /// Mutably borrows the underlying transport.
-    pub fn transport_mut(&mut self) -> &mut T {
+    pub const fn transport_mut(&mut self) -> &mut Guarded<T> {
         &mut self.transport
     }
 
@@ -191,7 +192,9 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
 
     /// Splits mutable transport access from read-only echo & pending-approval state for
     /// inbound event translation without cloning maps.
-    pub fn inbound_context_mut(&mut self) -> (&mut T, &EchoRegistry, &PendingApprovalPromptMap) {
+    pub fn inbound_context_mut(
+        &mut self,
+    ) -> (&mut Guarded<T>, &EchoRegistry, &PendingApprovalPromptMap) {
         (
             &mut self.transport,
             &self.echo_registry,
@@ -875,7 +878,12 @@ impl<T: WhatsAppTransport> BubbleSender for WhatsAppBubbleSink<'_, T> {
 impl<T: WhatsAppTransport> BodyHandler for WhatsAppBody<T> {
     fn discover(&mut self, params: BodyDiscoverParams) -> Result<BodyDiscoverResult, Waist2Error> {
         let places = self.known_places();
-        let capabilities = build_whatsapp_capabilities(&places);
+        // A number that is read only offers nothing to do, so no assistant tries.
+        let capabilities = if self.config.read_only {
+            Vec::new()
+        } else {
+            build_whatsapp_capabilities(&places)
+        };
         Ok(BodyDiscoverResult {
             body_id: params.body_id.unwrap_or_else(|| self.body_id.clone()),
             protocol_version: CURRENT_PROTOCOL_VERSION,

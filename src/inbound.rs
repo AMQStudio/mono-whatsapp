@@ -230,6 +230,8 @@ pub enum InboundAction {
 pub struct InboundTranslator {
     boot_timestamp_ms: u64,
     grace_ms: u64,
+    read_only: bool,
+    group_titles: HashMap<String, Option<String>>,
     pub group_audience: GroupAudienceCache,
     pub poll_secrets: PollSecretCache,
     /// LIDs already reported once as having no known phone number.
@@ -243,6 +245,8 @@ impl InboundTranslator {
         Self {
             boot_timestamp_ms,
             grace_ms: PRE_BOOT_GRACE_MS,
+            read_only: false,
+            group_titles: HashMap::new(),
             group_audience: GroupAudienceCache::default(),
             poll_secrets: PollSecretCache::default(),
             unmapped_lids_logged: HashSet::new(),
@@ -285,6 +289,13 @@ impl InboundTranslator {
     #[must_use]
     pub const fn with_grace_ms(mut self, grace_ms: u64) -> Self {
         self.grace_ms = grace_ms;
+        self
+    }
+
+    /// Addresses no message to the assistant: it is only to be read.
+    #[must_use]
+    pub const fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
         self
     }
 
@@ -448,7 +459,7 @@ impl InboundTranslator {
         }
 
         let mut attachments = Vec::new();
-        let (payload_json, named_jids, reply_to_pid) = self.extract_payload(
+        let (mut payload_json, named_jids, reply_to_pid) = self.extract_payload(
             inbound,
             base,
             &place,
@@ -457,6 +468,19 @@ impl InboundTranslator {
             &mut attachments,
         )?;
 
+        // People are known by the names they gave themselves, and groups by theirs.
+        if !inbound.info.push_name.is_empty() {
+            payload_json["sender_name"] = json!(inbound.info.push_name);
+        }
+        if is_group {
+            let title = self
+                .group_titles
+                .entry(bare_jid_string(chat_jid))
+                .or_insert_with(|| transport.group_title(chat_jid));
+            if let Some(title) = title {
+                payload_json["chat_title"] = json!(title);
+            }
+        }
         let payload_bytes = serde_json::to_vec(&payload_json).ok()?;
         let length = payload_bytes.len() as u64;
 
@@ -483,7 +507,9 @@ impl InboundTranslator {
             let own_actor = jid_to_actor(&own);
             named.iter().any(|n| n == &own_actor)
         });
-        let addressees = if !is_group || reply_to_own || mentions_own {
+        let addressees = if self.read_only {
+            Vec::new()
+        } else if !is_group || reply_to_own || mentions_own {
             vec![ActorId::new("soul")]
         } else {
             Vec::new()

@@ -4,6 +4,8 @@
 
 pub mod body;
 pub mod config;
+#[cfg(feature = "fake-phone")]
+pub mod fake_phone;
 pub mod inbound;
 pub mod transport;
 pub mod types;
@@ -15,8 +17,8 @@ pub use inbound::{
     PendingApprovalBinding, PendingApprovalPromptMap, PollSecretCache,
 };
 pub use transport::{
-    LiveWhatsAppTransport, OfflineWhatsAppTransport, PreparedMedia, PreparedSticker,
-    RecordedOutboundAction, WhatsAppTransport,
+    Guarded, LiveWhatsAppTransport, OfflineWhatsAppTransport, PreparedMedia, PreparedSticker,
+    READ_ONLY, RecordedOutboundAction, WhatsAppTransport,
 };
 pub use types::{
     ApprovalPromptRequest, CAP_APPROVAL_PROMPT, CAP_CHAT_DELETE, CAP_CHAT_EDIT, CAP_CHAT_MARK_READ,

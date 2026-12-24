@@ -24,6 +24,9 @@ pub struct WhatsAppPluginConfig {
     pub version: u32,
     #[serde(default)]
     pub db_path: Option<String>,
+    /// Nothing leaves this number and nobody is answered; messages are only read.
+    #[serde(default)]
+    pub read_only: bool,
     #[serde(default = "default_auto_typing_on_speak")]
     pub auto_typing_on_speak: bool,
     #[serde(default = "default_auto_mark_read")]
@@ -65,6 +68,7 @@ impl Default for WhatsAppPluginConfig {
         Self {
             version: default_version(),
             db_path: None,
+            read_only: false,
             auto_typing_on_speak: default_auto_typing_on_speak(),
             auto_mark_read: default_auto_mark_read(),
             history_grace_secs: default_history_grace_secs(),
@@ -142,6 +146,8 @@ impl WhatsAppPluginConfig {
             "# Defaults to $MONOHARNESS_PLUGIN_STATE_DIR/session.db if set,\n",
             "# otherwise $XDG_DATA_HOME/monoharness/whatsapp/session.db (~/.local/share/monoharness/whatsapp/session.db).\n",
             "# db_path = \"/path/to/session.db\"\n\n",
+            "# Read this number and never write from it: no replies, reactions, typing sign or read receipts.\n",
+            "read_only = false\n\n",
             "# Send composing/paused chatstate indicators around chat.speak delivery.\n",
             "auto_typing_on_speak = true\n\n",
             "# Automatically send read receipts for translated inbound WhatsApp messages.\n",
