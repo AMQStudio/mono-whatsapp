@@ -345,7 +345,10 @@ impl WhatsAppTransport for LiveWhatsAppTransport {
             _ => RevokeType::Sender,
         };
         self.rt
-            .block_on(self.client.revoke_message(chat.clone(), message_id, revoke_type))
+            .block_on(
+                self.client
+                    .revoke_message(chat.clone(), message_id, revoke_type),
+            )
             .map_err(|e| format!("revoke_message failed: {e}"))
     }
 
