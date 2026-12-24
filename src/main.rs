@@ -11,10 +11,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "fake-phone")]
+use body_whatsapp::ChannelMessage;
 use body_whatsapp::{
-    BlobStager, DEFAULT_BODY_ID, InboundAction, InboundTranslator, LiveWhatsAppTransport,
-    MemoryBlobLookup, UnreadMessage, WhatsAppBody, WhatsAppPluginConfig, WhatsAppTransport,
-    resolve_state_dir_from_env,
+    BlobStager, DEFAULT_BODY_ID, EmittedLog, InboundAction, InboundTranslator,
+    LiveWhatsAppTransport, MemoryBlobLookup, UnreadMessage, WhatsAppBody, WhatsAppPluginConfig,
+    WhatsAppTransport, bare_jid_string, resolve_state_dir_from_env,
 };
 use crossterm::event::{self, Event as CrosstermEvent, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::tty::IsTty;
@@ -33,6 +35,9 @@ use whatsapp_rust::wacore::types::events::{ConnectFailureReason, Event, EventKin
 const DEFAULT_PAIR_TIMEOUT_SECS: u64 = 120;
 const EXIT_CODE_TIMEOUT: i32 = 124;
 const EXIT_CODE_CANCELLED: i32 = 130;
+const HISTORY_BATCH_SIZE: usize = 10;
+const HISTORY_BATCH_PAUSE: Duration = Duration::from_millis(50);
+const PENDING_HISTORY_DIR: &str = "pending_history";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CliCommand {
@@ -391,6 +396,79 @@ fn emit_pair_json(val: Value) {
     let _ = io::stdout().flush();
 }
 
+fn spool_history_sync(dir: &Path, sync: &whatsapp_rust::wacore::types::events::LazyHistorySync) {
+    if let Err(err) = fs::create_dir_all(dir) {
+        eprintln!("whatsapp: failed to create pending history dir: {err}");
+        return;
+    }
+    let name = format!(
+        "{}-{}-{}-{}.bin",
+        now_epoch_ms(),
+        sync.sync_type(),
+        sync.chunk_order().unwrap_or(0),
+        sync.decompressed_size()
+    );
+    let path = dir.join(&name);
+    let tmp = dir.join(format!("{name}.tmp"));
+    if let Err(err) = fs::write(&tmp, sync.compressed_bytes().as_ref()) {
+        eprintln!("whatsapp: failed to spool history chunk: {err}");
+        return;
+    }
+    let _ = fs::rename(&tmp, &path);
+}
+
+fn drain_spooled_history(dir: &Path) -> Vec<whatsapp_rust::wacore::types::events::LazyHistorySync> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("bin"))
+        .collect();
+    files.sort();
+    let mut out = Vec::new();
+    for path in files {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let parts: Vec<&str> = stem.split('-').collect();
+        if parts.len() != 4 {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        let Ok(sync_type) = parts[1].parse::<i32>() else {
+            let _ = fs::remove_file(&path);
+            continue;
+        };
+        let chunk_order = parts[2].parse::<u32>().ok();
+        let Ok(decompressed_size) = parts[3].parse::<usize>() else {
+            let _ = fs::remove_file(&path);
+            continue;
+        };
+        if let Ok(bytes) = fs::read(&path) {
+            out.push(whatsapp_rust::wacore::types::events::LazyHistorySync::new(
+                whatsapp_rust::bytes::Bytes::from(bytes),
+                decompressed_size,
+                sync_type,
+                chunk_order,
+                None,
+            ));
+        }
+        let _ = fs::remove_file(&path);
+    }
+    out
+}
+
+fn effective_state_dir(db_path: &Path) -> Option<PathBuf> {
+    resolve_state_dir_from_env().or_else(|| {
+        db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    })
+}
+
 async fn run_pair_command(
     db_path: PathBuf,
     phone: Option<String>,
@@ -398,6 +476,7 @@ async fn run_pair_command(
     timeout_secs: u64,
     fresh: bool,
     json_mode: bool,
+    history_days: u32,
 ) -> Result<PairOutcome, String> {
     ensure_parent_dir(&db_path)?;
     if fresh {
@@ -430,9 +509,12 @@ async fn run_pair_command(
     let signal_tx_ev = signal_tx.clone();
     let pair_succeeded_ev = Arc::clone(&pair_succeeded);
 
-    let mut builder = Bot::builder()
-        .with_backend(store)
-        .skip_history_sync()
+    let spool_dir = effective_state_dir(&db_path).map(|d| d.join(PENDING_HISTORY_DIR));
+    let mut builder = Bot::builder().with_backend(store);
+    if history_days == 0 {
+        builder = builder.skip_history_sync();
+    }
+    let mut builder = builder
         .on_pair_code(move |code, timeout| async move {
             if json_mode {
                 emit_pair_json(serde_json::json!({
@@ -457,8 +539,16 @@ async fn run_pair_command(
         .on_event(move |event, _client| {
             let signal_tx = signal_tx_ev.clone();
             let pair_succeeded = Arc::clone(&pair_succeeded_ev);
+            let spool_dir = spool_dir.clone();
             async move {
                 match &*event {
+                    Event::HistorySync(lazy) => {
+                        if history_days > 0
+                            && let Some(ref dir) = spool_dir
+                        {
+                            spool_history_sync(dir, lazy);
+                        }
+                    }
                     Event::PairSuccess(_) => {
                         pair_succeeded.store(true, Ordering::Release);
                         if json_mode {
@@ -853,6 +943,15 @@ impl BlobStager for StdioBlobStager {
     }
 }
 
+/// Events delivered to [`serve`] from either live WhatsApp or `fake-phone`.
+enum ServeEvent {
+    Wa(Arc<Event>),
+    #[cfg(feature = "fake-phone")]
+    ChannelTitle(whatsapp_rust::Jid, String),
+    #[cfg(feature = "fake-phone")]
+    ChannelMessages(Vec<ChannelMessage>),
+}
+
 /// The same as [`run_live_stdio`], with a phone at a local address in place of WhatsApp's servers.
 #[cfg(feature = "fake-phone")]
 async fn run_with_fake_phone(
@@ -868,24 +967,58 @@ async fn run_with_fake_phone(
     let own = device.map_err(|e| e.to_string())?.and_then(|d| d.pn);
     let hello = serde_json::json!({ "op": "serve", "own": own.as_ref().map(ToString::to_string) });
     let (phone, mut line) = call(address, &hello, own)?;
-    let (tx, rx) = mpsc::channel::<Arc<Event>>(256);
+    let (live_tx, live_rx) = std::sync::mpsc::channel::<ServeEvent>();
+    let (history_tx, history_rx) = std::sync::mpsc::channel::<ServeEvent>();
     std::thread::spawn(move || {
         while let Some(happened) = line.next() {
-            let event = match happened {
-                FromPhone::Message(m) => Event::Messages(
-                    whatsapp_rust::types::events::MessageBatch::builder()
-                        .messages(vec![*m].into())
-                        .origin(whatsapp_rust::types::events::BatchOrigin::Live)
-                        .build(),
-                ),
-                _ => continue,
-            };
-            if tx.blocking_send(Arc::new(event)).is_err() {
-                break;
+            match happened {
+                FromPhone::Message(m) => {
+                    let event = Event::Messages(
+                        whatsapp_rust::types::events::MessageBatch::builder()
+                            .messages(vec![*m].into())
+                            .origin(whatsapp_rust::types::events::BatchOrigin::Live)
+                            .build(),
+                    );
+                    if live_tx.send(ServeEvent::Wa(Arc::new(event))).is_err() {
+                        break;
+                    }
+                }
+                FromPhone::HistorySync(sync) => {
+                    if history_tx
+                        .send(ServeEvent::Wa(Arc::new(Event::HistorySync(sync))))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                FromPhone::Channel { jid, title } => {
+                    if live_tx.send(ServeEvent::ChannelTitle(jid, title)).is_err() {
+                        break;
+                    }
+                }
+                FromPhone::ChannelMessages { messages } => {
+                    if history_tx
+                        .send(ServeEvent::ChannelMessages(messages))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                _ => {}
             }
         }
     });
-    serve(phone, rx, now_epoch_ms(), body_id, config).await
+    let state_dir = effective_state_dir(db_path);
+    serve(
+        phone,
+        live_rx,
+        history_rx,
+        now_epoch_ms(),
+        body_id,
+        config,
+        state_dir,
+    )
+    .await
 }
 
 /// Links the phone at a local address, with the same steps on the gateway's screen.
@@ -956,11 +1089,14 @@ async fn run_live_stdio(
         .map_err(|e| format!("failed to open WhatsApp SQLite store '{db_str}': {e}"))?;
 
     let boot_ts_ms = now_epoch_ms();
-    let (wa_event_tx, wa_event_rx) = mpsc::channel::<Arc<Event>>(256);
+    let (live_tx, live_rx) = std::sync::mpsc::channel::<ServeEvent>();
+    let (history_tx, history_rx) = std::sync::mpsc::channel::<ServeEvent>();
 
-    let bot = Bot::builder()
-        .with_backend(store)
-        .skip_history_sync()
+    let mut builder = Bot::builder().with_backend(store);
+    if config.history_days == 0 {
+        builder = builder.skip_history_sync();
+    }
+    let bot = builder
         .on_qr_code(|code, timeout| async move {
             render_qr_to_stderr(&code, timeout);
         })
@@ -972,11 +1108,17 @@ async fn run_live_stdio(
                 EventKind::Messages,
                 EventKind::Connected,
                 EventKind::LoggedOut,
+                EventKind::HistorySync,
             ],
             move |event, _client| {
-                let tx = wa_event_tx.clone();
+                let live_tx = live_tx.clone();
+                let history_tx = history_tx.clone();
                 async move {
-                    let _ = tx.send(event).await;
+                    if matches!(&*event, Event::HistorySync(_)) {
+                        let _ = history_tx.send(ServeEvent::Wa(event));
+                    } else {
+                        let _ = live_tx.send(ServeEvent::Wa(event));
+                    }
                 }
             },
         )
@@ -987,7 +1129,11 @@ async fn run_live_stdio(
     let bot_handle = bot.spawn();
     let transport =
         LiveWhatsAppTransport::new(bot_handle.client(), tokio::runtime::Handle::current());
-    serve(transport, wa_event_rx, boot_ts_ms, body_id, config).await?;
+    let state_dir = effective_state_dir(&db_path);
+    serve(
+        transport, live_rx, history_rx, boot_ts_ms, body_id, config, state_dir,
+    )
+    .await?;
     bot_handle.shutdown().await;
     Ok(())
 }
@@ -995,14 +1141,18 @@ async fn run_live_stdio(
 /// Carries messages between WhatsApp and the gateway until the gateway closes the line.
 async fn serve<T: WhatsAppTransport + Send + 'static>(
     transport: T,
-    mut wa_event_rx: mpsc::Receiver<Arc<Event>>,
+    live_rx: std::sync::mpsc::Receiver<ServeEvent>,
+    history_rx: std::sync::mpsc::Receiver<ServeEvent>,
     boot_ts_ms: u64,
     body_id: String,
     config: WhatsAppPluginConfig,
+    state_dir: Option<PathBuf>,
 ) -> Result<(), String> {
     let rt_handle = tokio::runtime::Handle::current();
     let blob_lookup = MemoryBlobLookup::default();
     let grace_ms = config.history_grace_secs.saturating_mul(1_000);
+    let history_days = config.history_days;
+    let history_per_chat = config.history_per_chat;
     let auto_mark_read = config.auto_mark_read && !config.read_only;
     let read_only = config.read_only;
     let body = Arc::new(Mutex::new(
@@ -1072,14 +1222,22 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
     });
 
     // Dedicated inbound WhatsApp event translator task.
+    // Live events always take priority over queued history batches.
     let ev_body = Arc::clone(&body);
     let ev_stdout = stdout_tx.clone();
     let ev_pending = Arc::clone(&pending_outbound);
     let ev_outbound = Arc::clone(&outbound_builder);
     let ev_rt = rt_handle.clone();
     let event_worker = tokio::task::spawn_blocking(move || {
+        use std::collections::VecDeque;
+        use std::sync::mpsc::RecvTimeoutError;
+
+        let mut emitted_log = state_dir
+            .as_deref()
+            .map_or_else(EmittedLog::in_memory, EmittedLog::load_from_dir);
         let mut translator = InboundTranslator::new(boot_ts_ms)
             .with_grace_ms(grace_ms)
+            .with_history_limits(history_days, history_per_chat)
             .with_read_only(read_only);
         let mut stager = StdioBlobStager {
             rt: ev_rt,
@@ -1088,90 +1246,352 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
             stdout_tx: ev_stdout.clone(),
         };
         let mut seq: u64 = 0;
+        let mut pending_percepts: VecDeque<(
+            String,
+            String,
+            monoharness_body_sdk::PerceptEmitParams,
+        )> = VecDeque::new();
 
-        while let Some(event) = wa_event_rx.blocking_recv() {
-            match &*event {
-                Event::Connected(_) => {
-                    eprintln!("WhatsApp live session connected.");
+        let send_percept = |percept: monoharness_body_sdk::PerceptEmitParams| {
+            let req = {
+                let mut ob = ev_outbound.lock().expect("outbound lock");
+                let id = ob.next_rpc_id();
+                monoharness_body_sdk::Waist2Request::new(
+                    Some(id),
+                    monoharness_body_sdk::Waist2Method::PerceptEmit,
+                    percept,
+                )
+            };
+            if let Ok(wire) = serde_json::to_string(&req) {
+                let _ = ev_stdout.blocking_send(wire);
+            }
+        };
+
+        let send_approval = |resolve: monoharness_body_sdk::ApprovalResolveParams| {
+            let req = {
+                let mut ob = ev_outbound.lock().expect("outbound lock");
+                let id = ob.next_rpc_id();
+                monoharness_body_sdk::Waist2Request::new(
+                    Some(id),
+                    monoharness_body_sdk::Waist2Method::ApprovalResolve,
+                    resolve,
+                )
+            };
+            if let Ok(wire) = serde_json::to_string(&req) {
+                let _ = ev_stdout.blocking_send(wire);
+            }
+        };
+
+        // Enqueue any history sync chunks spooled during pairing.
+        if history_days > 0
+            && let Some(ref dir) = state_dir
+        {
+            for sync in drain_spooled_history(&dir.join(PENDING_HISTORY_DIR)) {
+                seq = seq.saturating_add(1);
+                let prefix = format!("wa-spool-{boot_ts_ms}-{seq}");
+                let percepts = {
+                    let mut body_guard = ev_body.lock().expect("body lock");
+                    let (transport, echo_reg, _) = body_guard.inbound_context_mut();
+                    translator.translate_history_sync(
+                        &sync,
+                        transport,
+                        echo_reg,
+                        &mut emitted_log,
+                        &mut stager,
+                        &prefix,
+                    )
+                };
+                for p in percepts {
+                    pending_percepts.push_back((String::new(), String::new(), p));
                 }
-                Event::LoggedOut(info) => {
-                    eprintln!("WhatsApp session logged out: {:?}", info.reason);
+            }
+            let _ = emitted_log.flush();
+        }
+
+        let handle_live = |ev: ServeEvent,
+                           translator: &mut InboundTranslator,
+                           emitted_log: &mut EmittedLog,
+                           stager: &mut StdioBlobStager,
+                           pending_percepts: &mut VecDeque<(
+            String,
+            String,
+            monoharness_body_sdk::PerceptEmitParams,
+        )>,
+                           seq: &mut u64| {
+            match ev {
+                #[cfg(feature = "fake-phone")]
+                ServeEvent::ChannelTitle(jid, title) => {
+                    translator.set_channel_title(&jid, title);
                 }
-                Event::Messages(batch) => {
-                    for inbound in batch.iter() {
-                        seq = seq.saturating_add(1);
-                        let key = format!("wa-inbound-{boot_ts_ms}-{seq}");
-                        let action_opt = {
+                #[cfg(feature = "fake-phone")]
+                ServeEvent::ChannelMessages(_) => {}
+                ServeEvent::Wa(event) => match &*event {
+                    Event::Connected(_) => {
+                        eprintln!("WhatsApp live session connected.");
+                        let (groups, channels) = {
                             let mut body_guard = ev_body.lock().expect("body lock");
-                            let action = {
-                                let (transport, echo_reg, pending_approvals) =
-                                    body_guard.inbound_context_mut();
-                                translator.translate_inbound_action(
-                                    inbound,
+                            let (transport, _, _) = body_guard.inbound_context_mut();
+                            let groups = transport.get_participating_groups().unwrap_or_default();
+                            let channels = transport.list_channels().unwrap_or_default();
+                            (groups, channels)
+                        };
+                        for g in groups {
+                            translator.set_group_title(&g.jid, g.title);
+                            translator.group_audience.seed(&g.jid, g.participants);
+                        }
+                        for ch in channels {
+                            translator.set_channel_title(&ch.jid, ch.title);
+                            let msgs = {
+                                let mut body_guard = ev_body.lock().expect("body lock");
+                                let (transport, _, _) = body_guard.inbound_context_mut();
+                                let _ = transport.subscribe_channel_live(&ch.jid);
+                                if history_days > 0 && history_per_chat > 0 {
+                                    let count = u32::try_from(history_per_chat).unwrap_or(100);
+                                    transport
+                                        .get_channel_messages(&ch.jid, count)
+                                        .unwrap_or_default()
+                                } else {
+                                    Vec::new()
+                                }
+                            };
+                            if !msgs.is_empty() {
+                                *seq = seq.saturating_add(1);
+                                let prefix = format!("wa-chan-{boot_ts_ms}-{}", *seq);
+                                let percepts = {
+                                    let mut body_guard = ev_body.lock().expect("body lock");
+                                    let (transport, echo_reg, _) = body_guard.inbound_context_mut();
+                                    translator.translate_channel_messages(
+                                        msgs,
+                                        transport,
+                                        echo_reg,
+                                        emitted_log,
+                                        stager,
+                                        &prefix,
+                                    )
+                                };
+                                for p in percepts {
+                                    pending_percepts.push_back((String::new(), String::new(), p));
+                                }
+                            }
+                        }
+                        let _ = emitted_log.flush();
+                    }
+                    Event::LoggedOut(info) => {
+                        eprintln!("WhatsApp session logged out: {:?}", info.reason);
+                    }
+                    Event::Messages(batch) => {
+                        let mut sorted: Vec<_> = batch.iter().collect();
+                        if matches!(
+                            batch.origin,
+                            whatsapp_rust::types::events::BatchOrigin::OfflineDrain
+                        ) {
+                            sorted.sort_by_key(|m| {
+                                (
+                                    bare_jid_string(&m.info.source.chat),
+                                    m.info.timestamp.timestamp_millis(),
+                                    m.info.id.as_str(),
+                                )
+                            });
+                        }
+                        for inbound in sorted {
+                            let chat_key = bare_jid_string(&inbound.info.source.chat);
+                            if emitted_log.contains(&chat_key, &inbound.info.id) {
+                                continue;
+                            }
+                            *seq = seq.saturating_add(1);
+                            let key = format!("wa-inbound-{boot_ts_ms}-{}", *seq);
+                            let action_opt = {
+                                let mut body_guard = ev_body.lock().expect("body lock");
+                                let action = {
+                                    let (transport, echo_reg, pending_approvals) =
+                                        body_guard.inbound_context_mut();
+                                    translator.translate_inbound_action(
+                                        inbound,
+                                        transport,
+                                        echo_reg,
+                                        pending_approvals,
+                                        stager,
+                                        key,
+                                    )
+                                };
+                                if let Some(InboundAction::PerceptEmit(ref percept)) = action {
+                                    body_guard.register_place(percept.place.clone());
+                                    let is_channel =
+                                        whatsapp_rust::wacore_binary::JidExt::is_newsletter(
+                                            &inbound.info.source.chat,
+                                        );
+                                    let is_history =
+                                        serde_json::from_slice::<Value>(percept.payload.as_bytes())
+                                            .ok()
+                                            .and_then(|v| v.get("history").and_then(Value::as_bool))
+                                            .unwrap_or(false);
+                                    if auto_mark_read
+                                        && !is_history
+                                        && !inbound.info.source.is_from_me
+                                        && !is_channel
+                                    {
+                                        // whatsapp-rust: `sender` (the `participant` attr) is only
+                                        // valid for group messages.
+                                        let source = &inbound.info.source;
+                                        let is_group =
+                                            whatsapp_rust::wacore_binary::JidExt::is_group(
+                                                &source.chat,
+                                            );
+                                        body_guard.note_unread(
+                                            percept.place.clone(),
+                                            UnreadMessage {
+                                                chat: source.chat.clone(),
+                                                sender: is_group.then(|| source.sender.clone()),
+                                                id: inbound.info.id.clone(),
+                                            },
+                                        );
+                                    }
+                                }
+                                action
+                            };
+                            match action_opt {
+                                Some(InboundAction::PerceptEmit(percept)) => {
+                                    emitted_log.record(&chat_key, &inbound.info.id);
+                                    send_percept(*percept);
+                                }
+                                Some(InboundAction::ApprovalResolve(resolve)) => {
+                                    emitted_log.record(&chat_key, &inbound.info.id);
+                                    send_approval(*resolve);
+                                }
+                                None => {}
+                            }
+                        }
+                        let _ = emitted_log.flush();
+                    }
+                    _ => {}
+                },
+            }
+        };
+
+        let mut live_closed = false;
+        let mut history_closed = false;
+        while !live_closed || !history_closed || !pending_percepts.is_empty() {
+            // Drain all ready live events first so they always pass ahead of history.
+            while let Ok(ev) = live_rx.try_recv() {
+                handle_live(
+                    ev,
+                    &mut translator,
+                    &mut emitted_log,
+                    &mut stager,
+                    &mut pending_percepts,
+                    &mut seq,
+                );
+            }
+
+            // Pull queued history items when we don't already have a batch waiting.
+            if pending_percepts.is_empty() && !history_closed {
+                match history_rx.try_recv() {
+                    Ok(ServeEvent::Wa(event)) => {
+                        if let Event::HistorySync(lazy) = &*event
+                            && history_days > 0
+                        {
+                            seq = seq.saturating_add(1);
+                            let prefix = format!("wa-hist-{boot_ts_ms}-{seq}");
+                            let percepts = {
+                                let mut body_guard = ev_body.lock().expect("body lock");
+                                let (transport, echo_reg, _) = body_guard.inbound_context_mut();
+                                translator.translate_history_sync(
+                                    lazy,
                                     transport,
                                     echo_reg,
-                                    pending_approvals,
+                                    &mut emitted_log,
                                     &mut stager,
-                                    key,
+                                    &prefix,
                                 )
                             };
-                            if let Some(InboundAction::PerceptEmit(ref percept)) = action {
-                                body_guard.register_place(percept.place.clone());
-                                if auto_mark_read {
-                                    // whatsapp-rust: `sender` (the `participant` attr) is only
-                                    // valid for group messages.
-                                    let source = &inbound.info.source;
-                                    let is_group = whatsapp_rust::wacore_binary::JidExt::is_group(
-                                        &source.chat,
-                                    );
-                                    body_guard.note_unread(
-                                        percept.place.clone(),
-                                        UnreadMessage {
-                                            chat: source.chat.clone(),
-                                            sender: is_group.then(|| source.sender.clone()),
-                                            id: inbound.info.id.clone(),
-                                        },
-                                    );
-                                }
+                            for p in percepts {
+                                pending_percepts.push_back((String::new(), String::new(), p));
                             }
-                            action
-                        };
-                        match action_opt {
-                            Some(InboundAction::PerceptEmit(percept)) => {
-                                let req = {
-                                    let mut ob = ev_outbound.lock().expect("outbound lock");
-                                    let id = ob.next_rpc_id();
-                                    monoharness_body_sdk::Waist2Request::new(
-                                        Some(id),
-                                        monoharness_body_sdk::Waist2Method::PerceptEmit,
-                                        *percept,
-                                    )
-                                };
-                                if let Ok(wire) = serde_json::to_string(&req) {
-                                    let _ = ev_stdout.blocking_send(wire);
-                                }
+                            let _ = emitted_log.flush();
+                        }
+                    }
+                    #[cfg(feature = "fake-phone")]
+                    Ok(ServeEvent::ChannelMessages(msgs)) => {
+                        if history_days > 0 {
+                            seq = seq.saturating_add(1);
+                            let prefix = format!("wa-chan-{boot_ts_ms}-{seq}");
+                            let percepts = {
+                                let mut body_guard = ev_body.lock().expect("body lock");
+                                let (transport, echo_reg, _) = body_guard.inbound_context_mut();
+                                translator.translate_channel_messages(
+                                    msgs,
+                                    transport,
+                                    echo_reg,
+                                    &mut emitted_log,
+                                    &mut stager,
+                                    &prefix,
+                                )
+                            };
+                            for p in percepts {
+                                pending_percepts.push_back((String::new(), String::new(), p));
                             }
-                            Some(InboundAction::ApprovalResolve(resolve)) => {
-                                let req = {
-                                    let mut ob = ev_outbound.lock().expect("outbound lock");
-                                    let id = ob.next_rpc_id();
-                                    monoharness_body_sdk::Waist2Request::new(
-                                        Some(id),
-                                        monoharness_body_sdk::Waist2Method::ApprovalResolve,
-                                        resolve,
-                                    )
-                                };
-                                if let Ok(wire) = serde_json::to_string(&req) {
-                                    let _ = ev_stdout.blocking_send(wire);
-                                }
-                            }
-                            None => {}
+                            let _ = emitted_log.flush();
+                        }
+                    }
+                    #[cfg(feature = "fake-phone")]
+                    Ok(ServeEvent::ChannelTitle(_, _)) => {}
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        history_closed = true;
+                    }
+                }
+            }
+
+            if !pending_percepts.is_empty() {
+                for _ in 0..HISTORY_BATCH_SIZE {
+                    if let Some((_, _, p)) = pending_percepts.pop_front() {
+                        send_percept(p);
+                    } else {
+                        break;
+                    }
+                }
+                if !pending_percepts.is_empty() && !live_closed {
+                    match live_rx.recv_timeout(HISTORY_BATCH_PAUSE) {
+                        Ok(ev) => handle_live(
+                            ev,
+                            &mut translator,
+                            &mut emitted_log,
+                            &mut stager,
+                            &mut pending_percepts,
+                            &mut seq,
+                        ),
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => {
+                            live_closed = true;
                         }
                     }
                 }
-                _ => {}
+                continue;
+            }
+
+            if live_closed {
+                if !history_closed {
+                    std::thread::sleep(HISTORY_BATCH_PAUSE);
+                }
+                continue;
+            }
+
+            match live_rx.recv_timeout(HISTORY_BATCH_PAUSE) {
+                Ok(ev) => handle_live(
+                    ev,
+                    &mut translator,
+                    &mut emitted_log,
+                    &mut stager,
+                    &mut pending_percepts,
+                    &mut seq,
+                ),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    live_closed = true;
+                }
             }
         }
+        let _ = emitted_log.flush();
     });
 
     // Read stdin NDJSON frames and route requests vs responses.
@@ -1267,6 +1687,7 @@ fn main() {
                 timeout_secs,
                 fresh,
                 json_mode,
+                config.history_days,
             )) {
                 Ok(PairOutcome::Connected) => {}
                 Ok(PairOutcome::Cancelled) => std::process::exit(EXIT_CODE_CANCELLED),

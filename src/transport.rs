@@ -37,6 +37,33 @@ pub struct PreparedSticker {
     pub context_info: Option<Box<wa::ContextInfo>>,
 }
 
+/// Summary of a WhatsApp group returned during connect backfill.
+#[derive(Debug, Clone)]
+pub struct GroupSummary {
+    pub jid: Jid,
+    pub title: String,
+    pub participants: Vec<Jid>,
+}
+
+/// Summary of a followed WhatsApp channel (newsletter).
+#[derive(Debug, Clone)]
+pub struct ChannelInfo {
+    pub jid: Jid,
+    pub title: String,
+}
+
+/// A message fetched from a WhatsApp channel (newsletter).
+#[derive(Debug, Clone)]
+pub struct ChannelMessage {
+    pub channel_jid: Jid,
+    pub message_id: String,
+    pub server_id: u64,
+    /// Unix timestamp in milliseconds.
+    pub timestamp_ms: u64,
+    pub is_sender: bool,
+    pub message: wa::Message,
+}
+
 /// Transport abstraction isolating `whatsapp-rust` live network I/O from Waist-2 protocol logic.
 pub trait WhatsAppTransport {
     /// Own logged-in bare JID if available.
@@ -109,6 +136,35 @@ pub trait WhatsAppTransport {
     /// The name of a group as its members see it.
     fn group_title(&mut self, _group: &Jid) -> Option<String> {
         None
+    }
+
+    /// The name of a channel (newsletter) as its followers see it.
+    fn channel_title(&mut self, _channel: &Jid) -> Option<String> {
+        None
+    }
+
+    /// Returns all participating groups and their metadata (read-only).
+    fn get_participating_groups(&mut self) -> Result<Vec<GroupSummary>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Returns all followed channels (newsletters) (read-only).
+    fn list_channels(&mut self) -> Result<Vec<ChannelInfo>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Fetches recent messages from a followed channel (read-only).
+    fn get_channel_messages(
+        &mut self,
+        _channel: &Jid,
+        _count: u32,
+    ) -> Result<Vec<ChannelMessage>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Subscribes to live updates for a followed channel (read-only).
+    fn subscribe_channel_live(&mut self, _channel: &Jid) -> Result<(), String> {
+        Ok(())
     }
 
     /// Looks up the phone-number JID (`<digits>@s.whatsapp.net`) the client knows for a
@@ -240,6 +296,30 @@ impl<T: WhatsAppTransport> WhatsAppTransport for Guarded<T> {
 
     fn group_title(&mut self, group: &Jid) -> Option<String> {
         self.inner.group_title(group)
+    }
+
+    fn channel_title(&mut self, channel: &Jid) -> Option<String> {
+        self.inner.channel_title(channel)
+    }
+
+    fn get_participating_groups(&mut self) -> Result<Vec<GroupSummary>, String> {
+        self.inner.get_participating_groups()
+    }
+
+    fn list_channels(&mut self) -> Result<Vec<ChannelInfo>, String> {
+        self.inner.list_channels()
+    }
+
+    fn get_channel_messages(
+        &mut self,
+        channel: &Jid,
+        count: u32,
+    ) -> Result<Vec<ChannelMessage>, String> {
+        self.inner.get_channel_messages(channel, count)
+    }
+
+    fn subscribe_channel_live(&mut self, channel: &Jid) -> Result<(), String> {
+        self.inner.subscribe_channel_live(channel)
     }
 
     fn phone_for_lid(&mut self, lid: &Jid) -> Option<Jid> {
@@ -503,6 +583,91 @@ impl WhatsAppTransport for LiveWhatsAppTransport {
         meta.ok().map(|m| m.subject).filter(|s| !s.is_empty())
     }
 
+    fn channel_title(&mut self, channel: &Jid) -> Option<String> {
+        let meta = self
+            .rt
+            .block_on(self.client.newsletter().get_metadata(channel));
+        meta.ok().map(|m| m.name).filter(|s| !s.is_empty())
+    }
+
+    fn get_participating_groups(&mut self) -> Result<Vec<GroupSummary>, String> {
+        let groups = self
+            .rt
+            .block_on(self.client.groups().get_participating())
+            .map_err(|e| format!("get_participating failed: {e}"))?;
+        Ok(groups
+            .into_values()
+            .map(|m| GroupSummary {
+                jid: m.id.to_non_ad(),
+                title: m.subject,
+                participants: m
+                    .participants
+                    .into_iter()
+                    .map(|p| p.phone_number.unwrap_or(p.jid).to_non_ad())
+                    .collect(),
+            })
+            .collect())
+    }
+
+    fn list_channels(&mut self) -> Result<Vec<ChannelInfo>, String> {
+        let list = self
+            .rt
+            .block_on(self.client.newsletter().list_subscribed())
+            .map_err(|e| format!("list_subscribed failed: {e}"))?;
+        Ok(list
+            .into_iter()
+            .map(|m| ChannelInfo {
+                jid: m.jid.to_non_ad(),
+                title: m.name,
+            })
+            .collect())
+    }
+
+    fn get_channel_messages(
+        &mut self,
+        channel: &Jid,
+        count: u32,
+    ) -> Result<Vec<ChannelMessage>, String> {
+        let msgs = self
+            .rt
+            .block_on(
+                self.client
+                    .newsletter()
+                    .get_messages(channel.clone(), count, None),
+            )
+            .map_err(|e| format!("newsletter get_messages failed: {e}"))?;
+        Ok(msgs
+            .into_iter()
+            .filter_map(|m| {
+                let message = m.message?;
+                let id = if m.message_id.is_empty() {
+                    m.server_id.to_string()
+                } else {
+                    m.message_id
+                };
+                Some(ChannelMessage {
+                    channel_jid: channel.to_non_ad(),
+                    message_id: id,
+                    server_id: m.server_id,
+                    timestamp_ms: m.timestamp.saturating_mul(1_000),
+                    is_sender: m.is_sender,
+                    message,
+                })
+            })
+            .collect())
+    }
+
+    fn subscribe_channel_live(&mut self, channel: &Jid) -> Result<(), String> {
+        self.rt
+            .block_on(
+                self.client
+                    .newsletter()
+                    .subscribe_live_updates(channel.clone()),
+            )
+            .map(drop)
+            .map_err(|e| format!("newsletter subscribe_live_updates failed: {e}"))
+    }
+
     fn phone_for_lid(&mut self, lid: &Jid) -> Option<Jid> {
         if !lid.is_lid() {
             return None;
@@ -618,6 +783,8 @@ pub struct OfflineWhatsAppTransport {
     /// LID user part -> phone-number user part (offline stand-in for the client mapping).
     pub lid_to_phone: HashMap<String, String>,
     pub group_titles: HashMap<String, String>,
+    pub channel_titles: HashMap<String, String>,
+    pub channel_messages: HashMap<String, Vec<ChannelMessage>>,
     pub mock_media_bytes: Option<Vec<u8>>,
     pub fail_next_send: Option<String>,
 }
@@ -802,6 +969,57 @@ impl WhatsAppTransport for OfflineWhatsAppTransport {
 
     fn group_title(&mut self, group: &Jid) -> Option<String> {
         self.group_titles.get(&bare_jid_string(group)).cloned()
+    }
+
+    fn channel_title(&mut self, channel: &Jid) -> Option<String> {
+        self.channel_titles.get(&bare_jid_string(channel)).cloned()
+    }
+
+    fn get_participating_groups(&mut self) -> Result<Vec<GroupSummary>, String> {
+        Ok(self
+            .group_titles
+            .iter()
+            .filter_map(|(id, title)| {
+                let jid: Jid = id.parse().ok()?;
+                let participants = self.group_participants.get(id).cloned().unwrap_or_default();
+                Some(GroupSummary {
+                    jid,
+                    title: title.clone(),
+                    participants,
+                })
+            })
+            .collect())
+    }
+
+    fn list_channels(&mut self) -> Result<Vec<ChannelInfo>, String> {
+        Ok(self
+            .channel_titles
+            .iter()
+            .filter_map(|(id, title)| {
+                Some(ChannelInfo {
+                    jid: id.parse().ok()?,
+                    title: title.clone(),
+                })
+            })
+            .collect())
+    }
+
+    fn get_channel_messages(
+        &mut self,
+        channel: &Jid,
+        count: u32,
+    ) -> Result<Vec<ChannelMessage>, String> {
+        let mut msgs = self
+            .channel_messages
+            .get(&bare_jid_string(channel))
+            .cloned()
+            .unwrap_or_default();
+        if count > 0 && msgs.len() > count as usize {
+            msgs.sort_by_key(|m| m.timestamp_ms);
+            let skip = msgs.len() - count as usize;
+            msgs = msgs.into_iter().skip(skip).collect();
+        }
+        Ok(msgs)
     }
 
     fn phone_for_lid(&mut self, lid: &Jid) -> Option<Jid> {

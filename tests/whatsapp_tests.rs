@@ -457,8 +457,8 @@ fn inbound_filters_preboot_and_self_echo_and_normalizes_places_and_audiences() {
     );
     let mut stager = MemoryBlobStager::default();
 
-    // 1. Pre-boot historical message (boot - 30s) -> dropped
-    let stale = inbound_msg(
+    // 1. Pre-boot customer message within 12h (boot - 30s) -> live, NOT history (wants an answer)
+    let recent_offline = inbound_msg(
         "old-1",
         "6281111111:12@s.whatsapp.net",
         "6281111111:12@s.whatsapp.net",
@@ -466,17 +466,18 @@ fn inbound_filters_preboot_and_self_echo_and_normalizes_places_and_audiences() {
         false,
         (boot_ms - 30_000) as i64,
         wa::Message {
-            conversation: Some("old history".to_owned()),
+            conversation: Some("customer wrote while asleep".to_owned()),
             ..Default::default()
         },
     );
-    assert!(
-        translator
-            .translate_inbound(&stale, &mut transport, &echo, &mut stager, "k1")
-            .is_none()
-    );
+    let recent_p = translator
+        .translate_inbound(&recent_offline, &mut transport, &echo, &mut stager, "k1")
+        .expect("offline customer <12h is emitted");
+    let recent_json: Value = serde_json::from_slice(recent_p.payload.as_bytes()).unwrap();
+    assert!(recent_json.get("history").is_none());
+    assert_eq!(recent_p.addressees, vec![ActorId::new("soul")]);
 
-    // 2. Self-sent (is_from_me) -> dropped
+    // 2. Owner message written on own phone (is_from_me) -> emitted with from_me: true, no addressees
     let from_me = inbound_msg(
         "me-1",
         "6281111111@s.whatsapp.net",
@@ -485,14 +486,28 @@ fn inbound_filters_preboot_and_self_echo_and_normalizes_places_and_audiences() {
         true,
         (boot_ms + 1_000) as i64,
         wa::Message {
-            conversation: Some("my own echo".to_owned()),
+            conversation: Some("sent from my phone".to_owned()),
             ..Default::default()
         },
     );
+    let from_me_p = translator
+        .translate_inbound(&from_me, &mut transport, &echo, &mut stager, "k2")
+        .expect("owner phone message is emitted");
+    let from_me_json: Value = serde_json::from_slice(from_me_p.payload.as_bytes()).unwrap();
+    assert_eq!(from_me_json["from_me"], true);
+    assert!(from_me_json.get("history").is_none());
+    assert!(from_me_p.addressees.is_empty());
+    assert_eq!(
+        from_me_p.actor.as_str(),
+        "wa:user:6289999999@s.whatsapp.net"
+    );
     assert!(
-        translator
-            .translate_inbound(&from_me, &mut transport, &echo, &mut stager, "k2")
-            .is_none()
+        from_me_p
+            .audience
+            .as_ref()
+            .unwrap()
+            .members
+            .contains(&ActorId::new("wa:user:6281111111@s.whatsapp.net"))
     );
 
     // 3. EchoRegistry hit -> dropped
@@ -1881,4 +1896,584 @@ fn only_an_answered_chat_is_marked_read_and_markdown_becomes_whatsapp_text() {
         RecordedOutboundAction::Text { text, .. }
             if text.starts_with("*Harga*\n*Cuci AC* 75rb\n```\n**kode**")
     )));
+}
+
+fn zlib_store_test(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 11);
+    out.extend_from_slice(&[0x78, 0x01, 0x01]);
+    let len = u16::try_from(data.len()).unwrap();
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&(!len).to_le_bytes());
+    out.extend_from_slice(data);
+    let (mut s1, mut s2) = (1u32, 0u32);
+    for &b in data {
+        s1 = (s1 + u32::from(b)) % 65_521;
+        s2 = (s2 + s1) % 65_521;
+    }
+    out.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+    out
+}
+
+#[test]
+fn history_sync_orders_oldest_first_applies_limits_skips_media_and_dedups() {
+    use body_whatsapp::EmittedLog;
+    use whatsapp_rust::buffa::Message as _;
+    use whatsapp_rust::bytes::Bytes;
+    use whatsapp_rust::wacore::types::events::LazyHistorySync;
+
+    let boot_ms: u64 = 1_760_000_000_000;
+    let day_ms: u64 = 86_400_000;
+    let group_jid = "120363001@g.us";
+    let alice = "6281111111@s.whatsapp.net";
+    let bob = "6282222222@s.whatsapp.net";
+
+    let wmi_text =
+        |id: &str, sender: &str, from_me: bool, ts_ms: u64, text: &str| wa::HistorySyncMsg {
+            message: Some(wa::WebMessageInfo {
+                key: Some(wa::MessageKey {
+                    remote_jid: Some(group_jid.to_owned()),
+                    from_me: Some(from_me),
+                    id: Some(id.to_owned()),
+                    participant: Some(sender.to_owned()),
+                })
+                .into(),
+                message: Some(wa::Message {
+                    conversation: Some(text.to_owned()),
+                    ..Default::default()
+                })
+                .into(),
+                message_timestamp: Some(ts_ms / 1_000),
+                participant: Some(sender.to_owned()),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+
+    let mut img_wmi = wa::WebMessageInfo {
+        key: Some(wa::MessageKey {
+            remote_jid: Some(group_jid.to_owned()),
+            from_me: Some(false),
+            id: Some("h-img".to_owned()),
+            participant: Some(bob.to_owned()),
+        })
+        .into(),
+        message: Some(wa::Message {
+            image_message: Some(wa::message::ImageMessage {
+                caption: Some("old photo".to_owned()),
+                mimetype: Some("image/jpeg".to_owned()),
+                file_length: Some(4096),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .into(),
+        message_timestamp: Some((boot_ms - 2 * day_ms) / 1_000),
+        participant: Some(bob.to_owned()),
+        reactions: vec![wa::Reaction {
+            key: Some(wa::MessageKey {
+                remote_jid: Some(group_jid.to_owned()),
+                from_me: Some(false),
+                id: Some("h-react".to_owned()),
+                participant: Some(alice.to_owned()),
+            })
+            .into(),
+            text: Some("🔥".to_owned()),
+            sender_timestamp_ms: Some(i64::try_from(boot_ms - day_ms).unwrap()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    img_wmi.push_name = None; // Resolved from HistorySync.pushnames!
+
+    let sync_proto = wa::HistorySync {
+        sync_type: wa::history_sync::HistorySyncType::InitialBootstrap,
+        conversations: vec![wa::Conversation {
+            id: group_jid.to_owned(),
+            name: Some("Tim Lapangan".to_owned()),
+            messages: vec![
+                // Deliberately newest-first + one message older than 30 days + one own message.
+                wmi_text("h-too-old", alice, false, boot_ms - 40 * day_ms, "too old"),
+                wmi_text("h-3", bob, true, boot_ms - day_ms, "siap"),
+                wa::HistorySyncMsg {
+                    message: Some(img_wmi).into(),
+                    ..Default::default()
+                },
+                wmi_text("h-1", alice, false, boot_ms - 5 * day_ms, "halo"),
+            ],
+            ..Default::default()
+        }],
+        pushnames: vec![
+            wa::Pushname {
+                id: Some(alice.to_owned()),
+                pushname: Some("Alice".to_owned()),
+            },
+            wa::Pushname {
+                id: Some(bob.to_owned()),
+                pushname: Some("Bob".to_owned()),
+            },
+        ],
+        ..Default::default()
+    };
+    let raw = sync_proto.encode_to_vec();
+    let lazy = LazyHistorySync::new(
+        Bytes::from(zlib_store_test(&raw)),
+        raw.len(),
+        wa::history_sync::HistorySyncType::InitialBootstrap as i32,
+        Some(1),
+        Some(100),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut emitted = EmittedLog::load_from_dir(dir.path());
+    let mut transport = OfflineWhatsAppTransport::new();
+    transport.own_jid = Some("6289999999@s.whatsapp.net".parse().unwrap());
+    transport.mock_media_bytes = Some(vec![0xFF, 0xD8, 0xFF]); // Must NOT be downloaded for history!
+    let echo = EchoRegistry::default();
+    let mut stager = MemoryBlobStager::default();
+    let mut translator = InboundTranslator::new(boot_ms).with_history_limits(30, 100);
+
+    let percepts = translator.translate_history_sync(
+        &lazy,
+        &mut transport,
+        &echo,
+        &mut emitted,
+        &mut stager,
+        "hist",
+    );
+    let payloads: Vec<Value> = percepts
+        .iter()
+        .map(|p| serde_json::from_slice(p.payload.as_bytes()).unwrap())
+        .collect();
+
+    // h-too-old dropped; h-1, h-img, h-react, h-3 emitted oldest-first per chat.
+    let ids: Vec<&str> = payloads
+        .iter()
+        .map(|v| v["message_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["h-1", "h-img", "h-react", "h-3"]);
+
+    // Common contract fields.
+    assert_eq!(payloads[0]["history"], true);
+    assert_eq!(payloads[0]["chat_kind"], "group");
+    assert_eq!(payloads[0]["chat_title"], "Tim Lapangan");
+    assert_eq!(payloads[0]["sender_name"], "Alice");
+    assert!(payloads[0].get("from_me").is_none());
+    assert!(percepts[0].addressees.is_empty());
+
+    // Old media is metadata-only, never downloaded.
+    assert_eq!(payloads[1]["type"], "media");
+    assert_eq!(payloads[1]["kind"], "image");
+    assert_eq!(payloads[1]["caption"], "old photo");
+    assert_eq!(payloads[1]["mime_type"], "image/jpeg");
+    assert_eq!(payloads[1]["media"]["custody"], "metadata_only");
+    assert!(percepts[1].attachments.is_empty());
+
+    // Reaction from WebMessageInfo.reactions.
+    assert_eq!(payloads[2]["type"], "reaction");
+    assert_eq!(payloads[2]["target_message_id"], "h-img");
+    assert_eq!(payloads[2]["emoji"], "🔥");
+    assert_eq!(payloads[2]["removed"], false);
+    assert_eq!(payloads[2]["sender_name"], "Alice");
+
+    // Own history message.
+    assert_eq!(payloads[3]["from_me"], true);
+    assert_eq!(payloads[3]["history"], true);
+    assert_eq!(
+        percepts[3].actor.as_str(),
+        "wa:user:6289999999@s.whatsapp.net"
+    );
+
+    // Persist and reload emitted log -> zero duplicates on replay.
+    emitted.flush().unwrap();
+    let mut reloaded = EmittedLog::load_from_dir(dir.path());
+    let dup = translator.translate_history_sync(
+        &lazy,
+        &mut transport,
+        &echo,
+        &mut reloaded,
+        &mut stager,
+        "hist2",
+    );
+    assert!(dup.is_empty());
+
+    // history_per_chat keeps the latest N ordered oldest-first.
+    let mut fresh_log = EmittedLog::in_memory();
+    let mut capped = InboundTranslator::new(boot_ms).with_history_limits(30, 2);
+    let capped_percepts = capped.translate_history_sync(
+        &lazy,
+        &mut transport,
+        &echo,
+        &mut fresh_log,
+        &mut stager,
+        "cap",
+    );
+    let capped_ids: Vec<String> = capped_percepts
+        .iter()
+        .map(|p| {
+            serde_json::from_slice::<Value>(p.payload.as_bytes()).unwrap()["message_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(capped_ids, vec!["h-img", "h-react", "h-3"]);
+
+    // history_days = 0 switches history off.
+    let mut off_log = EmittedLog::in_memory();
+    let mut disabled = InboundTranslator::new(boot_ms).with_history_limits(0, 100);
+    assert!(
+        disabled
+            .translate_history_sync(
+                &lazy,
+                &mut transport,
+                &echo,
+                &mut off_log,
+                &mut stager,
+                "off"
+            )
+            .is_empty()
+    );
+}
+
+#[test]
+fn offline_twelve_hour_rule_distinguishes_recent_customer_from_history() {
+    let boot_ms: u64 = 1_760_000_000_000;
+    let hour_ms: u64 = 3_600_000;
+    let mut transport = OfflineWhatsAppTransport::new();
+    transport.own_jid = Some("6289999999@s.whatsapp.net".parse().unwrap());
+    let echo = EchoRegistry::default();
+    let mut stager = MemoryBlobStager::default();
+    let mut translator = InboundTranslator::new(boot_ms).with_history_limits(30, 100);
+
+    // 11h ago from customer -> NOT history, wants answer.
+    let m_11h = inbound_msg(
+        "c-11h",
+        "628111@s.whatsapp.net",
+        "628111@s.whatsapp.net",
+        false,
+        false,
+        (boot_ms - 11 * hour_ms) as i64,
+        wa::Message {
+            conversation: Some("pagi".to_owned()),
+            ..Default::default()
+        },
+    );
+    let p_11h = translator
+        .translate_inbound(&m_11h, &mut transport, &echo, &mut stager, "k1")
+        .unwrap();
+    let j_11h: Value = serde_json::from_slice(p_11h.payload.as_bytes()).unwrap();
+    assert!(j_11h.get("history").is_none());
+    assert_eq!(p_11h.addressees, vec![ActorId::new("soul")]);
+
+    // 13h ago from customer -> IS history, no addressees.
+    let m_13h = inbound_msg(
+        "c-13h",
+        "628111@s.whatsapp.net",
+        "628111@s.whatsapp.net",
+        false,
+        false,
+        (boot_ms - 13 * hour_ms) as i64,
+        wa::Message {
+            conversation: Some("semalam".to_owned()),
+            ..Default::default()
+        },
+    );
+    let p_13h = translator
+        .translate_inbound(&m_13h, &mut transport, &echo, &mut stager, "k2")
+        .unwrap();
+    let j_13h: Value = serde_json::from_slice(p_13h.payload.as_bytes()).unwrap();
+    assert_eq!(j_13h["history"], true);
+    assert!(p_13h.addressees.is_empty());
+
+    // 1h ago from owner phone (pre-boot) -> IS history + from_me, no addressees.
+    let m_own = inbound_msg(
+        "o-1h",
+        "628111@s.whatsapp.net",
+        "6289999999@s.whatsapp.net",
+        false,
+        true,
+        (boot_ms - hour_ms) as i64,
+        wa::Message {
+            conversation: Some("sudah saya balas".to_owned()),
+            ..Default::default()
+        },
+    );
+    let p_own = translator
+        .translate_inbound(&m_own, &mut transport, &echo, &mut stager, "k3")
+        .unwrap();
+    let j_own: Value = serde_json::from_slice(p_own.payload.as_bytes()).unwrap();
+    assert_eq!(j_own["history"], true);
+    assert_eq!(j_own["from_me"], true);
+    assert!(p_own.addressees.is_empty());
+}
+
+#[test]
+fn channels_are_read_only_and_never_offered_by_capabilities() {
+    use body_whatsapp::{ChannelMessage, EmittedLog};
+    use monoharness_body_sdk::BodyId;
+    let boot_ms: u64 = 1_760_000_000_000;
+    let ch_jid: Jid = "120363999@newsletter".parse().unwrap();
+    let mut transport = OfflineWhatsAppTransport::new();
+    transport
+        .channel_titles
+        .insert("120363999@newsletter".to_owned(), "Berita Mono".to_owned());
+    let echo = EchoRegistry::default();
+    let mut stager = MemoryBlobStager::default();
+    let mut emitted = EmittedLog::in_memory();
+    let mut translator = InboundTranslator::new(boot_ms).with_history_limits(30, 100);
+
+    let percepts = translator.translate_channel_messages(
+        vec![
+            ChannelMessage {
+                channel_jid: ch_jid.clone(),
+                message_id: "ch-2".to_owned(),
+                server_id: 2,
+                timestamp_ms: boot_ms + 1_000,
+                is_sender: false,
+                message: wa::Message {
+                    conversation: Some("rilis baru".to_owned()),
+                    ..Default::default()
+                },
+            },
+            ChannelMessage {
+                channel_jid: ch_jid.clone(),
+                message_id: "ch-1".to_owned(),
+                server_id: 1,
+                timestamp_ms: boot_ms - 86_400_000,
+                is_sender: false,
+                message: wa::Message {
+                    conversation: Some("rilis lama".to_owned()),
+                    ..Default::default()
+                },
+            },
+        ],
+        &mut transport,
+        &echo,
+        &mut emitted,
+        &mut stager,
+        "ch",
+    );
+    assert_eq!(percepts.len(), 2);
+    assert_eq!(
+        percepts[0].place.as_str(),
+        "wa:channel:120363999@newsletter"
+    );
+    assert!(percepts[0].addressees.is_empty());
+    let j0: Value = serde_json::from_slice(percepts[0].payload.as_bytes()).unwrap();
+    let j1: Value = serde_json::from_slice(percepts[1].payload.as_bytes()).unwrap();
+    assert_eq!(j0["message_id"], "ch-1");
+    assert_eq!(j0["chat_kind"], "channel");
+    assert_eq!(j0["chat_title"], "Berita Mono");
+    assert_eq!(j0["history"], true);
+    assert_eq!(j1["message_id"], "ch-2");
+    assert!(j1.get("history").is_none());
+
+    // Body refuses to register or execute capabilities on a channel place.
+    let mut body = WhatsAppBody::offline(BodyId::new("body-whatsapp"));
+    body.register_place(PlaceId::new("wa:channel:120363999@newsletter"));
+    let disc = body
+        .discover(BodyDiscoverParams {
+            headers: Waist2Headers::new("disc-ch"),
+            body_id: None,
+        })
+        .unwrap();
+    assert!(
+        !disc
+            .places
+            .iter()
+            .any(|p| p.as_str().starts_with("wa:channel:"))
+    );
+    assert!(disc.capabilities.iter().all(|c| {
+        !c.places
+            .iter()
+            .any(|p| p.as_str().starts_with("wa:channel:"))
+    }));
+    let refused = body
+        .execute(exec_params(
+            "act-ch",
+            CAP_CHAT_SPEAK,
+            "wa:channel:120363999@newsletter",
+            b"hi".to_vec(),
+        ))
+        .unwrap();
+    assert_eq!(refused.receipt.unwrap().outcome, ReceiptOutcome::Refused);
+}
+
+#[test]
+fn gif_and_contact_phone_follow_shared_payload_contract() {
+    let boot_ms: u64 = 1_760_000_000_000;
+    let mut transport = OfflineWhatsAppTransport::new();
+    let echo = EchoRegistry::default();
+    let mut stager = MemoryBlobStager::default();
+    let mut translator = InboundTranslator::new(boot_ms);
+
+    let gif = inbound_msg(
+        "gif-1",
+        "628111@s.whatsapp.net",
+        "628111@s.whatsapp.net",
+        false,
+        false,
+        (boot_ms + 1_000) as i64,
+        wa::Message {
+            video_message: Some(wa::message::VideoMessage {
+                mimetype: Some("video/mp4".to_owned()),
+                gif_playback: Some(true),
+                seconds: Some(3),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        },
+    );
+    let p_gif = translator
+        .translate_inbound(&gif, &mut transport, &echo, &mut stager, "g1")
+        .unwrap();
+    let j_gif: Value = serde_json::from_slice(p_gif.payload.as_bytes()).unwrap();
+    assert_eq!(j_gif["type"], "media");
+    assert_eq!(j_gif["kind"], "gif");
+    assert_eq!(j_gif["chat_kind"], "dm");
+
+    let contact = inbound_msg(
+        "ct-1",
+        "628111@s.whatsapp.net",
+        "628111@s.whatsapp.net",
+        false,
+        false,
+        (boot_ms + 2_000) as i64,
+        wa::Message {
+            contact_message: Some(wa::message::ContactMessage {
+                display_name: Some("Budi".to_owned()),
+                vcard: Some(
+                    "BEGIN:VCARD\nVERSION:3.0\nFN:Budi\nTEL;type=CELL:+62812345678\nEND:VCARD"
+                        .to_owned(),
+                ),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        },
+    );
+    let p_ct = translator
+        .translate_inbound(&contact, &mut transport, &echo, &mut stager, "c1")
+        .unwrap();
+    let j_ct: Value = serde_json::from_slice(p_ct.payload.as_bytes()).unwrap();
+    assert_eq!(j_ct["type"], "contact");
+    assert_eq!(j_ct["display_name"], "Budi");
+    assert_eq!(j_ct["phone"], "+62812345678");
+}
+
+#[cfg(feature = "fake-phone")]
+#[test]
+fn fake_phone_supports_history_groups_channels_media_stickers_reactions_edits_revokes_and_from_me()
+{
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use body_whatsapp::EmittedLog;
+    use body_whatsapp::fake_phone::{FromPhone, call};
+    use std::io::Write as _;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let webp = b"RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00\x00\x00\x00\x00\x01\x00\x01\x00";
+    let webp_b64 = STANDARD.encode(webp);
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 256];
+        let _ = std::io::Read::read(&mut sock, &mut buf);
+        let lines = vec![
+            json!({ "group": "1203631@g.us", "title": "Grup Uji", "members": ["6281@s.whatsapp.net"] }),
+            json!({ "channel": "1203632@newsletter", "title": "Kanal Uji" }),
+            json!({ "message": { "chat": "6281@s.whatsapp.net", "sender": "6281@s.whatsapp.net", "id": "m-stk", "sticker": webp_b64, "is_animated": false, "at_ms": 1_760_000_001_000i64 } }),
+            json!({ "message": { "chat": "6281@s.whatsapp.net", "sender": "6281@s.whatsapp.net", "id": "m-vox", "voice": STANDARD.encode(b"ogg"), "seconds": 4, "at_ms": 1_760_000_002_000i64 } }),
+            json!({ "message": { "chat": "6281@s.whatsapp.net", "sender": "6281@s.whatsapp.net", "id": "m-rct", "reaction": "👍", "target": "m-stk", "at_ms": 1_760_000_003_000i64 } }),
+            json!({ "message": { "chat": "6281@s.whatsapp.net", "sender": "6281@s.whatsapp.net", "id": "m-edt", "edit": "diperbarui", "target": "m-stk", "at_ms": 1_760_000_004_000i64 } }),
+            json!({ "message": { "chat": "6281@s.whatsapp.net", "sender": "6281@s.whatsapp.net", "id": "m-rev", "revoke": true, "target": "m-stk", "at_ms": 1_760_000_005_000i64 } }),
+            json!({ "message": { "chat": "6281@s.whatsapp.net", "id": "m-own", "from_me": true, "text": "dari hp", "at_ms": 1_760_000_006_000i64 } }),
+            json!({ "history": { "pushnames": { "6281@s.whatsapp.net": "Siti" }, "conversations": [{ "chat": "1203631@g.us", "title": "Grup Uji", "messages": [{ "id": "h-fp-1", "sender": "6281@s.whatsapp.net", "text": "arsip", "at_ms": 1_759_900_000_000i64 }] }] } }),
+            json!({ "channel_messages": { "channel": "1203632@newsletter", "title": "Kanal Uji", "messages": [{ "id": "ch-fp-1", "text": "info", "at_ms": 1_760_000_007_000i64 }] } }),
+        ];
+        for l in lines {
+            writeln!(sock, "{l}").unwrap();
+        }
+        sock.flush().unwrap();
+    });
+
+    let own: Jid = "6289@s.whatsapp.net".parse().unwrap();
+    let (mut phone, mut line) = call(&addr, &json!({ "op": "serve" }), Some(own)).unwrap();
+    let boot_ms = 1_760_000_000_000;
+    let echo = EchoRegistry::default();
+    let mut stager = MemoryBlobStager::default();
+    let mut emitted = EmittedLog::in_memory();
+    let mut tr = InboundTranslator::new(boot_ms).with_history_limits(30, 100);
+
+    let mut seen_types = Vec::new();
+    let mut saw_history = false;
+    let mut saw_channel = false;
+    while let Some(ev) = line.next() {
+        match ev {
+            FromPhone::Channel { jid, title } => {
+                tr.set_channel_title(&jid, title);
+                saw_channel = true;
+            }
+            FromPhone::Message(m) => {
+                let p = tr
+                    .translate_inbound(&m, &mut phone, &echo, &mut stager, "fp")
+                    .unwrap();
+                let j: Value = serde_json::from_slice(p.payload.as_bytes()).unwrap();
+                if j["type"] == "sticker" {
+                    assert_eq!(j["mime_type"], "image/webp");
+                    assert_eq!(j["media"]["custody"], "inline_base64");
+                }
+                if j["message_id"] == "m-vox" {
+                    assert_eq!(j["kind"], "voice");
+                    assert_eq!(j["seconds"], 4);
+                }
+                if j["message_id"] == "m-own" {
+                    assert_eq!(j["from_me"], true);
+                }
+                seen_types.push(j["type"].as_str().unwrap().to_owned());
+            }
+            FromPhone::HistorySync(sync) => {
+                let ps = tr.translate_history_sync(
+                    &sync,
+                    &mut phone,
+                    &echo,
+                    &mut emitted,
+                    &mut stager,
+                    "fph",
+                );
+                assert_eq!(ps.len(), 1);
+                let j: Value = serde_json::from_slice(ps[0].payload.as_bytes()).unwrap();
+                assert_eq!(j["history"], true);
+                assert_eq!(j["chat_title"], "Grup Uji");
+                assert_eq!(j["sender_name"], "Siti");
+                saw_history = true;
+            }
+            FromPhone::ChannelMessages { messages } => {
+                let ps = tr.translate_channel_messages(
+                    messages,
+                    &mut phone,
+                    &echo,
+                    &mut emitted,
+                    &mut stager,
+                    "fpc",
+                );
+                assert_eq!(ps.len(), 1);
+                let j: Value = serde_json::from_slice(ps[0].payload.as_bytes()).unwrap();
+                assert_eq!(j["chat_kind"], "channel");
+                assert_eq!(j["chat_title"], "Kanal Uji");
+            }
+            _ => {}
+        }
+    }
+    server.join().unwrap();
+    assert!(saw_channel);
+    assert!(saw_history);
+    assert_eq!(
+        seen_types,
+        vec!["sticker", "media", "reaction", "edit", "revoke", "text"]
+    );
 }

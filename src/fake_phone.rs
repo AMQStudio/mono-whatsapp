@@ -1,6 +1,53 @@
 //! Test builds only (feature `fake-phone`): a phone at the end of a local socket instead of
-//! WhatsApp's servers. Everything behind [`WhatsAppTransport`] and [`InboundMessage`] is the same
-//! code that people run. One JSON object a line; `WHATSAPP_FAKE_PHONE` is the address.
+//! WhatsApp's servers. Everything behind [`WhatsAppTransport`], [`InboundMessage`], and
+//! [`LazyHistorySync`] is the same code that people run.
+//!
+//! One JSON object per line; `WHATSAPP_FAKE_PHONE` is the socket address (`host:port`).
+//!
+//! ## Inbound lines (phone -> plugin)
+//!
+//! - `{"qr": "<qr_data>"}` — emit a pairing QR code.
+//! - `{"code": "<pair_code>"}` — emit an 8-digit pairing code.
+//! - `{"linked": "<own_jid>"}` — mark pairing complete for `<own_jid>`.
+//! - `{"logged_out": true}` — emit a logout event.
+//! - `{"group": "<jid>@g.us", "title": "<name>", "members": ["<jid>", ...]}` — register a group's
+//!   title and member list.
+//! - `{"channel": "<id>@newsletter", "title": "<name>"}` — register a followed channel (newsletter).
+//! - `{"message": { ... }}` — deliver one inbound message (live or offline). Supported fields:
+//!   - `chat` (required): `<jid>` (`@s.whatsapp.net`, `@g.us`, or `@newsletter`).
+//!   - `id` (required): message ID.
+//!   - `sender`: `<jid>` (optional for `@newsletter`, defaults to `chat`; optional for `from_me`).
+//!   - `name`: sender push name.
+//!   - `at_ms`: Unix timestamp in milliseconds.
+//!   - `offline`: `true` to mark `info.is_offline = true`.
+//!   - `from_me`: `true` for messages sent by the owner on their own phone.
+//!   - `reply_to`: stanza ID being replied to.
+//!   - `reply_to_sender`: participant JID of the quoted message.
+//!   - `quoted_text`: text of the quoted message.
+//!   - `mentions`: `["<jid>", ...]`.
+//!   - Body (pick one; default is text):
+//!     - `text`: plain text (or caption for media).
+//!     - `image`: base64 bytes (`mime_type` defaults to `image/jpeg`).
+//!     - `video`: base64 bytes (`mime_type` defaults to `video/mp4`, `seconds`, `gif`).
+//!     - `voice`: base64 bytes (`ptt: true`, `mime_type` defaults to `audio/ogg; codecs=opus`, `seconds`).
+//!     - `audio`: base64 bytes (`ptt: false`, `mime_type` defaults to `audio/mpeg`, `seconds`).
+//!     - `document`: base64 bytes (`filename`, `mime_type` defaults to `application/octet-stream`).
+//!     - `sticker`: base64 WebP bytes (`mime_type` defaults to `image/webp`, `is_animated`).
+//!     - `reaction`: emoji string (`""` removes) with `target`: target message ID.
+//!     - `edit`: replacement text with `target`: target message ID.
+//!     - `revoke`: `true` with `target`: target message ID.
+//!     - `location`: `{"lat": f64, "lon": f64, "name"?: str, "address"?: str}`.
+//!     - `contact`: `{"name": str, "phone": str}`.
+//! - `{"history": {"pushnames": {"<jid>": "<name>"}, "conversations": [{"chat": "<jid>", "title"?: "<name>", "messages": [ { ...message fields... } ]}]}}`
+//!   — deliver a zlib-compressed `wa::HistorySync` payload as `Event::HistorySync`.
+//! - `{"channel_messages": {"channel": "<id>@newsletter", "title"?: "<name>", "messages": [ { ...message fields... } ]}}`
+//!   — deliver fetched history messages for a followed channel.
+//!
+//! ## Outbound lines (plugin -> phone)
+//!
+//! Handshake: `{"op": "pair", "phone"?: str}` or `{"op": "serve", "own"?: str}`.
+//! Actions: `op` is one of `text`, `reaction`, `typing`, `media`, `sticker`, `poll`, `read`,
+//! `edit`, or `delete`, each stamped with a sequential `id` (`FAKE00000001`, ...).
 
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Write as _};
@@ -10,17 +57,24 @@ use std::sync::{Arc, Mutex};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
-use whatsapp_rust::types::events::InboundMessage;
-use whatsapp_rust::types::message::{MessageInfo, MessageSource};
+use whatsapp_rust::buffa::Message as _;
+use whatsapp_rust::bytes::Bytes;
+use whatsapp_rust::wacore::proto_helpers::MessageExt as _;
+use whatsapp_rust::wacore::types::events::{InboundMessage, LazyHistorySync};
+use whatsapp_rust::wacore::types::message::{MessageInfo, MessageSource};
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{ChatStateType, Jid};
 
-use crate::transport::{PreparedMedia, PreparedSticker, WhatsAppTransport};
+use crate::transport::{
+    ChannelInfo, ChannelMessage, GroupSummary, PreparedMedia, PreparedSticker, WhatsAppTransport,
+};
 use crate::types::bare_jid_string;
 
 pub const ENV_ADDRESS: &str = "WHATSAPP_FAKE_PHONE";
 
 type Groups = Arc<Mutex<HashMap<String, (String, Vec<Jid>)>>>;
+type Channels = Arc<Mutex<HashMap<String, String>>>;
+type MediaStore = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
 /// What the phone tells the plugin.
 pub enum FromPhone {
@@ -28,6 +82,9 @@ pub enum FromPhone {
     Code(String),
     Linked(Jid),
     Message(Box<InboundMessage>),
+    HistorySync(Box<LazyHistorySync>),
+    Channel { jid: Jid, title: String },
+    ChannelMessages { messages: Vec<ChannelMessage> },
     LoggedOut,
 }
 
@@ -36,13 +93,16 @@ pub struct FakePhone {
     own: Option<Jid>,
     sent: u64,
     groups: Groups,
-    media: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    channels: Channels,
+    media: MediaStore,
 }
 
 pub struct PhoneLine {
     lines: std::io::Lines<BufReader<TcpStream>>,
+    own: Option<Jid>,
     groups: Groups,
-    media: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    channels: Channels,
+    media: MediaStore,
 }
 
 /// Calls the phone. `hello` says what for: `{"op": "pair"}` or `{"op": "serve"}`.
@@ -58,18 +118,25 @@ pub fn call(
         TcpStream::connect(address).map_err(|e| format!("no phone at {address}: {e}"))?;
     writeln!(line, "{hello}").map_err(|e| e.to_string())?;
     let reader = BufReader::new(line.try_clone().map_err(|e| e.to_string())?);
-    let (groups, media) = (Groups::default(), Arc::default());
+    let (groups, channels, media) = (
+        Groups::default(),
+        Channels::default(),
+        MediaStore::default(),
+    );
     Ok((
         FakePhone {
             line,
-            own,
+            own: own.clone(),
             sent: 0,
             groups: Arc::clone(&groups),
+            channels: Arc::clone(&channels),
             media: Arc::clone(&media),
         },
         PhoneLine {
             lines: reader.lines(),
+            own,
             groups,
+            channels,
             media,
         },
     ))
@@ -77,6 +144,7 @@ pub fn call(
 
 impl PhoneLine {
     /// Waits for the next thing that happens on the phone; `None` when it hung up.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<FromPhone> {
         loop {
             let v: Value = serde_json::from_str(&self.lines.next()?.ok()?).ok()?;
@@ -86,7 +154,9 @@ impl PhoneLine {
             } else if let Some(code) = text("code") {
                 return Some(FromPhone::Code(code));
             } else if let Some(own) = text("linked") {
-                return Some(FromPhone::Linked(own.parse().ok()?));
+                let parsed: Jid = own.parse().ok()?;
+                self.own = Some(parsed.clone());
+                return Some(FromPhone::Linked(parsed));
             } else if v["logged_out"] == true {
                 return Some(FromPhone::LoggedOut);
             } else if let Some(id) = text("group") {
@@ -97,6 +167,22 @@ impl PhoneLine {
                     .lock()
                     .expect("groups")
                     .insert(id, (title, members));
+            } else if let Some(id) = text("channel") {
+                let jid: Jid = id.parse().ok()?;
+                let title = text("title").unwrap_or_default();
+                self.channels
+                    .lock()
+                    .expect("channels")
+                    .insert(bare_jid_string(&jid), title.clone());
+                return Some(FromPhone::Channel { jid, title });
+            } else if v["history"].is_object() {
+                if let Some(sync) = self.build_history_sync(&v["history"]) {
+                    return Some(FromPhone::HistorySync(Box::new(sync)));
+                }
+            } else if v["channel_messages"].is_object() {
+                if let Some(messages) = self.build_channel_messages(&v["channel_messages"]) {
+                    return Some(FromPhone::ChannelMessages { messages });
+                }
             } else if v["message"].is_object() {
                 return self
                     .message(&v["message"])
@@ -105,33 +191,210 @@ impl PhoneLine {
         }
     }
 
-    fn message(&self, m: &Value) -> Option<InboundMessage> {
+    fn build_message_body(&self, m: &Value, chat: &Jid, id: &str) -> wa::Message {
         let text = |k: &str| m[k].as_str().map(ToOwned::to_owned);
-        let chat: Jid = m["chat"].as_str()?.parse().ok()?;
-        let id = text("id")?;
         let strings = |k: &str| {
             let list = m[k].as_array().into_iter().flatten();
             list.filter_map(|x| x.as_str().map(ToOwned::to_owned))
                 .collect::<Vec<_>>()
         };
-        let quoted = text("reply_to");
-        let context = (quoted.is_some() || m["mentions"].is_array()).then(|| wa::ContextInfo {
-            stanza_id: quoted,
-            participant: text("reply_to_sender"),
-            mentioned_jid: strings("mentions"),
-            ..Default::default()
-        });
-        let message = if let Some(bytes) = text("image").and_then(|b| STANDARD.decode(b).ok()) {
+        let quoted_id = text("reply_to");
+        let quoted_text = text("quoted_text");
+        let context = (quoted_id.is_some() || quoted_text.is_some() || m["mentions"].is_array())
+            .then(|| wa::ContextInfo {
+                stanza_id: quoted_id,
+                participant: text("reply_to_sender"),
+                quoted_message: quoted_text
+                    .map(|qt| wa::Message {
+                        conversation: Some(qt),
+                        ..Default::default()
+                    })
+                    .into(),
+                mentioned_jid: strings("mentions"),
+                ..Default::default()
+            });
+
+        let store_media = |bytes: Vec<u8>| -> u64 {
+            let len = bytes.len() as u64;
             self.media
                 .lock()
                 .expect("media")
-                .insert(id.clone(), bytes.clone());
+                .insert(id.to_owned(), bytes);
+            len
+        };
+
+        if let Some(bytes) = text("image").and_then(|b| STANDARD.decode(b).ok()) {
+            let len = store_media(bytes);
             wa::Message {
                 image_message: Some(wa::message::ImageMessage {
                     caption: text("text"),
-                    mimetype: Some("image/jpeg".to_owned()),
-                    file_length: Some(bytes.len() as u64),
-                    direct_path: Some(id.clone()),
+                    mimetype: Some(text("mime_type").unwrap_or_else(|| "image/jpeg".to_owned())),
+                    file_length: Some(len),
+                    direct_path: Some(id.to_owned()),
+                    context_info: context.into(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            }
+        } else if let Some(bytes) = text("video").and_then(|b| STANDARD.decode(b).ok()) {
+            let len = store_media(bytes);
+            wa::Message {
+                video_message: Some(wa::message::VideoMessage {
+                    caption: text("text"),
+                    mimetype: Some(text("mime_type").unwrap_or_else(|| "video/mp4".to_owned())),
+                    seconds: m["seconds"].as_u64().and_then(|s| u32::try_from(s).ok()),
+                    gif_playback: m["gif"].as_bool(),
+                    file_length: Some(len),
+                    direct_path: Some(id.to_owned()),
+                    context_info: context.into(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            }
+        } else if let Some(bytes) = text("voice").and_then(|b| STANDARD.decode(b).ok()) {
+            let len = store_media(bytes);
+            wa::Message {
+                audio_message: Some(wa::message::AudioMessage {
+                    mimetype: Some(
+                        text("mime_type").unwrap_or_else(|| "audio/ogg; codecs=opus".to_owned()),
+                    ),
+                    seconds: m["seconds"].as_u64().and_then(|s| u32::try_from(s).ok()),
+                    ptt: Some(true),
+                    file_length: Some(len),
+                    direct_path: Some(id.to_owned()),
+                    context_info: context.into(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            }
+        } else if let Some(bytes) = text("audio").and_then(|b| STANDARD.decode(b).ok()) {
+            let len = store_media(bytes);
+            wa::Message {
+                audio_message: Some(wa::message::AudioMessage {
+                    mimetype: Some(text("mime_type").unwrap_or_else(|| "audio/mpeg".to_owned())),
+                    seconds: m["seconds"].as_u64().and_then(|s| u32::try_from(s).ok()),
+                    ptt: Some(false),
+                    file_length: Some(len),
+                    direct_path: Some(id.to_owned()),
+                    context_info: context.into(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            }
+        } else if let Some(bytes) = text("document").and_then(|b| STANDARD.decode(b).ok()) {
+            let len = store_media(bytes);
+            wa::Message {
+                document_message: Some(wa::message::DocumentMessage {
+                    caption: text("text"),
+                    file_name: text("filename"),
+                    mimetype: Some(
+                        text("mime_type").unwrap_or_else(|| "application/octet-stream".to_owned()),
+                    ),
+                    file_length: Some(len),
+                    direct_path: Some(id.to_owned()),
+                    context_info: context.into(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            }
+        } else if let Some(bytes) = text("sticker").and_then(|b| STANDARD.decode(b).ok()) {
+            let len = store_media(bytes);
+            wa::Message {
+                sticker_message: Some(wa::message::StickerMessage {
+                    mimetype: Some(text("mime_type").unwrap_or_else(|| "image/webp".to_owned())),
+                    is_animated: m["is_animated"].as_bool(),
+                    file_length: Some(len),
+                    direct_path: Some(id.to_owned()),
+                    context_info: context.into(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            }
+        } else if let Some(emoji) = m["reaction"].as_str() {
+            let target_id = text("target").or_else(|| text("reply_to"));
+            wa::Message {
+                reaction_message: Some(wa::message::ReactionMessage {
+                    key: Some(wa::MessageKey {
+                        remote_jid: Some(bare_jid_string(chat)),
+                        from_me: Some(false),
+                        id: target_id,
+                        participant: None,
+                    })
+                    .into(),
+                    text: Some(emoji.to_owned()),
+                    sender_timestamp_ms: m["at_ms"].as_i64(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            }
+        } else if let Some(new_text) = text("edit") {
+            let target_id = text("target").or_else(|| text("reply_to"));
+            wa::Message {
+                protocol_message: Some(wa::message::ProtocolMessage {
+                    key: Some(wa::MessageKey {
+                        remote_jid: Some(bare_jid_string(chat)),
+                        from_me: Some(m["from_me"] == true),
+                        id: target_id,
+                        participant: None,
+                    })
+                    .into(),
+                    r#type: Some(wa::message::protocol_message::Type::MessageEdit),
+                    edited_message: Some(wa::Message {
+                        conversation: Some(new_text),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            }
+        } else if m["revoke"] == true {
+            let target_id = text("target").or_else(|| text("reply_to"));
+            wa::Message {
+                protocol_message: Some(wa::message::ProtocolMessage {
+                    key: Some(wa::MessageKey {
+                        remote_jid: Some(bare_jid_string(chat)),
+                        from_me: Some(m["from_me"] == true),
+                        id: target_id,
+                        participant: None,
+                    })
+                    .into(),
+                    r#type: Some(wa::message::protocol_message::Type::Revoke),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            }
+        } else if m["location"].is_object() {
+            let loc = &m["location"];
+            wa::Message {
+                location_message: Some(wa::message::LocationMessage {
+                    degrees_latitude: loc["lat"].as_f64(),
+                    degrees_longitude: loc["lon"].as_f64(),
+                    name: loc["name"].as_str().map(ToOwned::to_owned),
+                    address: loc["address"].as_str().map(ToOwned::to_owned),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            }
+        } else if m["contact"].is_object() {
+            let c = &m["contact"];
+            let name = c["name"].as_str().unwrap_or("").to_owned();
+            let phone = c["phone"].as_str().unwrap_or("");
+            let vcard = format!("BEGIN:VCARD\nVERSION:3.0\nFN:{name}\nTEL:{phone}\nEND:VCARD");
+            wa::Message {
+                contact_message: Some(wa::message::ContactMessage {
+                    display_name: Some(name),
+                    vcard: Some(vcard),
                     ..Default::default()
                 })
                 .into(),
@@ -152,16 +415,37 @@ impl PhoneLine {
                 conversation: text("text"),
                 ..Default::default()
             }
+        }
+    }
+
+    fn message(&self, m: &Value) -> Option<InboundMessage> {
+        let text = |k: &str| m[k].as_str().map(ToOwned::to_owned);
+        let chat: Jid = m["chat"].as_str()?.parse().ok()?;
+        let id = text("id")?;
+        let is_from_me = m["from_me"] == true;
+        let chat_str = bare_jid_string(&chat);
+        let is_group = chat_str.ends_with("@g.us");
+        let is_channel = chat_str.ends_with("@newsletter");
+        let sender: Jid = if let Some(s) = text("sender") {
+            s.parse().ok()?
+        } else if is_from_me {
+            self.own.clone().unwrap_or_else(|| chat.clone())
+        } else if is_channel {
+            chat.clone()
+        } else {
+            return None;
         };
+        let message = self.build_message_body(m, &chat, &id);
         let mut info = MessageInfo {
             id,
             push_name: text("name").unwrap_or_default(),
+            is_offline: m["offline"] == true,
             ..Default::default()
         };
         info.source = MessageSource {
-            is_group: chat.to_string().ends_with("@g.us"),
-            is_from_me: m["from_me"] == true,
-            sender: m["sender"].as_str()?.parse().ok()?,
+            is_group,
+            is_from_me,
+            sender,
             chat,
             ..Default::default()
         };
@@ -175,6 +459,131 @@ impl PhoneLine {
                 .build(),
         )
     }
+
+    fn build_history_sync(&self, h: &Value) -> Option<LazyHistorySync> {
+        let mut conversations = Vec::new();
+        for c in h["conversations"].as_array().into_iter().flatten() {
+            let chat_str = c["chat"].as_str()?;
+            let chat: Jid = chat_str.parse().ok()?;
+            let title = c["title"].as_str().map(ToOwned::to_owned);
+            let mut messages = Vec::new();
+            for (idx, m) in c["messages"].as_array().into_iter().flatten().enumerate() {
+                let Some(id) = m["id"].as_str().map(ToOwned::to_owned) else {
+                    continue;
+                };
+                let body = self.build_message_body(m, &chat, &id);
+                let ts_secs = m["at_ms"].as_u64().map(|ms| ms / 1_000).unwrap_or(0);
+                let is_from_me = m["from_me"] == true;
+                let participant = m["sender"].as_str().map(ToOwned::to_owned);
+                messages.push(wa::HistorySyncMsg {
+                    message: Some(wa::WebMessageInfo {
+                        key: Some(wa::MessageKey {
+                            remote_jid: Some(bare_jid_string(&chat)),
+                            from_me: Some(is_from_me),
+                            id: Some(id),
+                            participant: participant.clone(),
+                        })
+                        .into(),
+                        message: Some(body).into(),
+                        message_timestamp: Some(ts_secs),
+                        participant,
+                        push_name: m["name"].as_str().map(ToOwned::to_owned),
+                        ..Default::default()
+                    })
+                    .into(),
+                    msg_order_id: Some(idx as u64 + 1),
+                });
+            }
+            conversations.push(wa::Conversation {
+                id: bare_jid_string(&chat),
+                name: title.clone(),
+                display_name: title,
+                messages,
+                ..Default::default()
+            });
+        }
+        let mut pushnames = Vec::new();
+        if let Some(map) = h["pushnames"].as_object() {
+            for (id, name) in map {
+                if let Some(n) = name.as_str() {
+                    pushnames.push(wa::Pushname {
+                        id: Some(id.clone()),
+                        pushname: Some(n.to_owned()),
+                    });
+                }
+            }
+        }
+        let sync = wa::HistorySync {
+            sync_type: wa::history_sync::HistorySyncType::InitialBootstrap,
+            conversations,
+            pushnames,
+            ..Default::default()
+        };
+        let raw = sync.encode_to_vec();
+        let compressed = zlib_store(&raw);
+        Some(LazyHistorySync::new(
+            Bytes::from(compressed),
+            raw.len(),
+            wa::history_sync::HistorySyncType::InitialBootstrap as i32,
+            Some(1),
+            Some(100),
+        ))
+    }
+
+    fn build_channel_messages(&self, v: &Value) -> Option<Vec<ChannelMessage>> {
+        let chat: Jid = v["channel"].as_str()?.parse().ok()?;
+        if let Some(title) = v["title"].as_str() {
+            self.channels
+                .lock()
+                .expect("channels")
+                .insert(bare_jid_string(&chat), title.to_owned());
+        }
+        let mut out = Vec::new();
+        for (idx, m) in v["messages"].as_array().into_iter().flatten().enumerate() {
+            let Some(id) = m["id"].as_str().map(ToOwned::to_owned) else {
+                continue;
+            };
+            let body = self.build_message_body(m, &chat, &id);
+            out.push(ChannelMessage {
+                channel_jid: chat.clone(),
+                message_id: id,
+                server_id: m["server_id"].as_u64().unwrap_or(idx as u64 + 1),
+                timestamp_ms: m["at_ms"].as_u64().unwrap_or(0),
+                is_sender: m["from_me"] == true,
+                message: body,
+            });
+        }
+        Some(out)
+    }
+}
+
+/// Wraps `data` in a valid RFC 1950 zlib stream using uncompressed DEFLATE stored blocks.
+fn zlib_store(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 6 + (data.len() / 65_535 + 1) * 5);
+    out.extend_from_slice(&[0x78, 0x01]);
+    let mut pos = 0;
+    while pos < data.len() || pos == 0 {
+        let end = (pos + 65_535).min(data.len());
+        let chunk = &data[pos..end];
+        let is_final = end == data.len();
+        out.push(if is_final { 0x01 } else { 0x00 });
+        let len = u16::try_from(chunk.len()).expect("chunk <= 65535");
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(chunk);
+        pos = end;
+        if is_final {
+            break;
+        }
+    }
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in data {
+        s1 = (s1 + u32::from(b)) % 65_521;
+        s2 = (s2 + s1) % 65_521;
+    }
+    out.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+    out
 }
 
 fn chrono_at(ms: i64) -> Option<whatsapp_rust::chrono::DateTime<whatsapp_rust::chrono::Utc>> {
@@ -287,11 +696,64 @@ impl WhatsAppTransport for FakePhone {
         groups.get(&bare_jid_string(group)).map(|g| g.0.clone())
     }
 
+    fn channel_title(&mut self, channel: &Jid) -> Option<String> {
+        let channels = self.channels.lock().expect("channels");
+        channels.get(&bare_jid_string(channel)).cloned()
+    }
+
+    fn get_participating_groups(&mut self) -> Result<Vec<GroupSummary>, String> {
+        let groups = self.groups.lock().expect("groups");
+        Ok(groups
+            .iter()
+            .filter_map(|(id, (title, members))| {
+                Some(GroupSummary {
+                    jid: id.parse().ok()?,
+                    title: title.clone(),
+                    participants: members.clone(),
+                })
+            })
+            .collect())
+    }
+
+    fn list_channels(&mut self) -> Result<Vec<ChannelInfo>, String> {
+        let channels = self.channels.lock().expect("channels");
+        Ok(channels
+            .iter()
+            .filter_map(|(id, title)| {
+                Some(ChannelInfo {
+                    jid: id.parse().ok()?,
+                    title: title.clone(),
+                })
+            })
+            .collect())
+    }
+
     fn download_media(&mut self, message: &wa::Message) -> Result<Option<Vec<u8>>, String> {
-        let id = message
+        let base = message.get_base_message();
+        let id = base
             .image_message
             .as_option()
-            .and_then(|i| i.direct_path.clone());
+            .and_then(|i| i.direct_path.clone())
+            .or_else(|| {
+                base.video_message
+                    .as_option()
+                    .and_then(|v| v.direct_path.clone())
+            })
+            .or_else(|| {
+                base.audio_message
+                    .as_option()
+                    .and_then(|a| a.direct_path.clone())
+            })
+            .or_else(|| {
+                base.document_message
+                    .as_option()
+                    .and_then(|d| d.direct_path.clone())
+            })
+            .or_else(|| {
+                base.sticker_message
+                    .as_option()
+                    .and_then(|s| s.direct_path.clone())
+            });
         Ok(id.and_then(|id| self.media.lock().expect("media").get(&id).cloned()))
     }
 }
