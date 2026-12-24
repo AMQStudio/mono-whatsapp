@@ -351,6 +351,18 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
 /// Readiness of the WhatsApp session at `db_path` as the JSON the gateway reads
 /// (`{"ready", "needs", "detail"}`). Opens the local store only: never touches the network.
 async fn readiness_report(db_path: &Path) -> Value {
+    let mut report = session_report(db_path).await;
+    // The settings are known before the first link, so that a private number can be set to read only.
+    let declared = monoharness_body_kit::discover_meta_from_plugin_metadata(include_str!(
+        "../plugin-metadata.json"
+    ));
+    if let Some(meta) = declared {
+        report["config_schema"] = meta["config_schema"].clone();
+    }
+    report
+}
+
+async fn session_report(db_path: &Path) -> Value {
     let setup_steps = serde_json::json!([
         {
             "id": "pair",
