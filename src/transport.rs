@@ -106,10 +106,144 @@ pub trait WhatsAppTransport {
     /// Downloads decrypted media bytes from an inbound WhatsApp message if downloadable.
     fn download_media(&mut self, message: &wa::Message) -> Result<Option<Vec<u8>>, String>;
 
+    /// The name of a group as its members see it.
+    fn group_title(&mut self, _group: &Jid) -> Option<String> {
+        None
+    }
+
     /// Looks up the phone-number JID (`<digits>@s.whatsapp.net`) the client knows for a
     /// LID JID. `None` when no mapping is stored.
     fn phone_for_lid(&mut self, _lid: &Jid) -> Option<Jid> {
         None
+    }
+}
+
+/// What a send gets back while the number is read only.
+pub const READ_ONLY: &str = "this WhatsApp number is connected read only: nothing is sent from it";
+
+/// The only way out of the plugin. While the number is read only, nothing passes: no message,
+/// reaction, typing sign or read receipt.
+#[derive(Debug, Default)]
+pub struct Guarded<T> {
+    inner: T,
+    read_only: bool,
+}
+
+impl<T: WhatsAppTransport> Guarded<T> {
+    #[must_use]
+    pub const fn new(inner: T) -> Self {
+        Self {
+            inner,
+            read_only: false,
+        }
+    }
+
+    pub const fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
+    #[must_use]
+    pub const fn inner(&self) -> &T {
+        &self.inner
+    }
+
+    fn out(&mut self) -> Result<&mut T, String> {
+        if self.read_only {
+            Err(READ_ONLY.to_owned())
+        } else {
+            Ok(&mut self.inner)
+        }
+    }
+}
+
+impl<T: WhatsAppTransport> WhatsAppTransport for Guarded<T> {
+    fn own_jid(&self) -> Option<Jid> {
+        self.inner.own_jid()
+    }
+
+    fn send_text(
+        &mut self,
+        chat: &Jid,
+        text: &str,
+        context: Option<wa::ContextInfo>,
+    ) -> Result<String, String> {
+        self.out()?.send_text(chat, text, context)
+    }
+
+    fn send_reaction(
+        &mut self,
+        chat: &Jid,
+        target_key: wa::MessageKey,
+        emoji: &str,
+    ) -> Result<String, String> {
+        self.out()?.send_reaction(chat, target_key, emoji)
+    }
+
+    fn send_chatstate(&mut self, chat: &Jid, state: ChatStateType) -> Result<(), String> {
+        self.out()?.send_chatstate(chat, state)
+    }
+
+    fn send_media(&mut self, chat: &Jid, items: &[PreparedMedia]) -> Result<Vec<String>, String> {
+        self.out()?.send_media(chat, items)
+    }
+
+    fn send_sticker(&mut self, chat: &Jid, sticker: &PreparedSticker) -> Result<String, String> {
+        self.out()?.send_sticker(chat, sticker)
+    }
+
+    fn send_poll(
+        &mut self,
+        chat: &Jid,
+        question: &str,
+        options: &[String],
+        selectable_count: u32,
+    ) -> Result<(String, Vec<u8>), String> {
+        self.out()?
+            .send_poll(chat, question, options, selectable_count)
+    }
+
+    fn mark_read(
+        &mut self,
+        chat: &Jid,
+        sender: Option<&Jid>,
+        message_ids: &[String],
+    ) -> Result<(), String> {
+        self.out()?.mark_read(chat, sender, message_ids)
+    }
+
+    fn edit_message(
+        &mut self,
+        chat: &Jid,
+        original_id: &str,
+        new_text: &str,
+    ) -> Result<String, String> {
+        self.out()?.edit_message(chat, original_id, new_text)
+    }
+
+    fn revoke_message(
+        &mut self,
+        chat: &Jid,
+        message_id: &str,
+        original_sender: Option<&Jid>,
+    ) -> Result<(), String> {
+        self.out()?
+            .revoke_message(chat, message_id, original_sender)
+    }
+
+    fn get_group_participants(&mut self, group: &Jid) -> Result<Vec<Jid>, String> {
+        self.inner.get_group_participants(group)
+    }
+
+    fn download_media(&mut self, message: &wa::Message) -> Result<Option<Vec<u8>>, String> {
+        self.inner.download_media(message)
+    }
+
+    fn group_title(&mut self, group: &Jid) -> Option<String> {
+        self.inner.group_title(group)
+    }
+
+    fn phone_for_lid(&mut self, lid: &Jid) -> Option<Jid> {
+        self.inner.phone_for_lid(lid)
     }
 }
 
@@ -364,6 +498,11 @@ impl WhatsAppTransport for LiveWhatsAppTransport {
             .collect())
     }
 
+    fn group_title(&mut self, group: &Jid) -> Option<String> {
+        let meta = self.rt.block_on(self.client.groups().get_metadata(group));
+        meta.ok().map(|m| m.subject).filter(|s| !s.is_empty())
+    }
+
     fn phone_for_lid(&mut self, lid: &Jid) -> Option<Jid> {
         if !lid.is_lid() {
             return None;
@@ -478,6 +617,7 @@ pub struct OfflineWhatsAppTransport {
     pub group_participants: HashMap<String, Vec<Jid>>,
     /// LID user part -> phone-number user part (offline stand-in for the client mapping).
     pub lid_to_phone: HashMap<String, String>,
+    pub group_titles: HashMap<String, String>,
     pub mock_media_bytes: Option<Vec<u8>>,
     pub fail_next_send: Option<String>,
 }
@@ -658,6 +798,10 @@ impl WhatsAppTransport for OfflineWhatsAppTransport {
 
     fn download_media(&mut self, _message: &wa::Message) -> Result<Option<Vec<u8>>, String> {
         Ok(self.mock_media_bytes.clone())
+    }
+
+    fn group_title(&mut self, group: &Jid) -> Option<String> {
+        self.group_titles.get(&bare_jid_string(group)).cloned()
     }
 
     fn phone_for_lid(&mut self, lid: &Jid) -> Option<Jid> {
