@@ -2689,3 +2689,92 @@ fn status_broadcast_and_on_demand_log_and_poll_retraction() {
     assert_eq!(j_clear["poll_message_id"], "poll-1");
     assert_eq!(j_clear["selected_options"], json!([]));
 }
+
+#[test]
+fn emitted_and_on_demand_logs_append_linearly_for_1000_messages_and_compact_on_load() {
+    use body_whatsapp::{EMITTED_LOG_FILENAME, EmittedLog, ON_DEMAND_LOG_FILENAME, OnDemandLog};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut emitted = EmittedLog::load_from_dir(dir.path());
+    for i in 0..1_000u32 {
+        assert!(emitted.record("628111@s.whatsapp.net", &format!("msg-{i:04}")));
+        emitted.flush().unwrap();
+    }
+    let path = dir.path().join(EMITTED_LOG_FILENAME);
+    let file_len = std::fs::metadata(&path).unwrap().len();
+    // Append-only: total bytes written equals exact final file size (no quadratic rewrites).
+    assert_eq!(emitted.bytes_written(), file_len);
+    assert!(
+        file_len < 1_000 * 80,
+        "expected linear append size for 1000 lines, got {file_len} bytes"
+    );
+
+    // Append duplicate + corrupt line, reload compacts once and preserves all 1000 IDs.
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(f, "{{\"c\":\"628111@s.whatsapp.net\",\"id\":\"msg-0000\"}}").unwrap();
+        writeln!(f, "not json at all").unwrap();
+    }
+    let reloaded = EmittedLog::load_from_dir(dir.path());
+    for i in 0..1_000u32 {
+        assert!(reloaded.contains("628111@s.whatsapp.net", &format!("msg-{i:04}")));
+    }
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), file_len);
+
+    // OnDemandLog also appends linearly without rewriting.
+    let mut od = OnDemandLog::load_from_dir(dir.path());
+    for i in 0..200u32 {
+        assert!(od.record(&format!("628{i:04}@s.whatsapp.net")));
+        od.flush().unwrap();
+    }
+    let od_len = std::fs::metadata(dir.path().join(ON_DEMAND_LOG_FILENAME))
+        .unwrap()
+        .len();
+    assert_eq!(od.bytes_written(), od_len);
+}
+
+#[cfg(feature = "fake-phone")]
+#[test]
+fn fake_phone_skips_bad_lines_and_defaults_dm_sender_to_chat() {
+    use body_whatsapp::fake_phone::{FromPhone, call};
+    use std::io::Write as _;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 128];
+        let _ = std::io::Read::read(&mut sock, &mut buf);
+        for line in [
+            "not valid json".to_owned(),
+            json!({ "message": { "chat": "1203631@g.us", "id": "bad-group-no-sender", "text": "x" } })
+                .to_string(),
+            json!({ "message": { "chat": "628123@s.whatsapp.net", "id": "dm-no-sender", "text": "halo" } })
+                .to_string(),
+        ] {
+            writeln!(sock, "{line}").unwrap();
+        }
+        sock.flush().unwrap();
+    });
+
+    let (_phone, mut line) = call(&addr, &json!({ "op": "serve" }), None).unwrap();
+    let mut received = Vec::new();
+    while let Some(ev) = line.next() {
+        if let FromPhone::Message(m) = ev {
+            received.push((m.info.id.clone(), m.info.source.sender.to_string()));
+        }
+    }
+    server.join().unwrap();
+    assert_eq!(
+        received,
+        vec![(
+            "dm-no-sender".to_owned(),
+            "628123@s.whatsapp.net".to_owned()
+        )]
+    );
+}

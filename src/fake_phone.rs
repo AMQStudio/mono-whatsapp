@@ -16,7 +16,7 @@
 //! - `{"message": { ... }}` — deliver one inbound message (live or offline). Supported fields:
 //!   - `chat` (required): `<jid>` (`@s.whatsapp.net`, `@g.us`, or `@newsletter`).
 //!   - `id` (required): message ID.
-//!   - `sender`: `<jid>` (optional for `@newsletter`, defaults to `chat`; optional for `from_me`).
+//!   - `sender`: `<jid>` (optional for DMs and `@newsletter`, defaults to `chat`; optional for `from_me`).
 //!   - `name`: sender push name.
 //!   - `at_ms`: Unix timestamp in milliseconds.
 //!   - `offline`: `true` to mark `info.is_offline = true`.
@@ -144,19 +144,34 @@ pub fn call(
 
 impl PhoneLine {
     /// Waits for the next thing that happens on the phone; `None` when it hung up.
+    /// Bad or unreadable lines are logged to stderr and skipped without closing the stream.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<FromPhone> {
         loop {
-            let v: Value = serde_json::from_str(&self.lines.next()?.ok()?).ok()?;
+            let raw = self.lines.next()?.ok()?;
+            let v: Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("fake-phone: skipping unreadable line ({err}): {raw}");
+                    continue;
+                }
+            };
             let text = |k: &str| v[k].as_str().map(ToOwned::to_owned);
             if let Some(qr) = text("qr") {
                 return Some(FromPhone::Qr(qr));
             } else if let Some(code) = text("code") {
                 return Some(FromPhone::Code(code));
             } else if let Some(own) = text("linked") {
-                let parsed: Jid = own.parse().ok()?;
-                self.own = Some(parsed.clone());
-                return Some(FromPhone::Linked(parsed));
+                match own.parse::<Jid>() {
+                    Ok(parsed) => {
+                        self.own = Some(parsed.clone());
+                        return Some(FromPhone::Linked(parsed));
+                    }
+                    Err(err) => {
+                        eprintln!("fake-phone: skipping invalid linked JID '{own}': {err}");
+                        continue;
+                    }
+                }
             } else if v["logged_out"] == true {
                 return Some(FromPhone::LoggedOut);
             } else if let Some(id) = text("group") {
@@ -171,25 +186,37 @@ impl PhoneLine {
                     .expect("groups")
                     .insert(id, (title, members, is_announcement, admins));
             } else if let Some(id) = text("channel") {
-                let jid: Jid = id.parse().ok()?;
-                let title = text("title").unwrap_or_default();
-                self.channels
-                    .lock()
-                    .expect("channels")
-                    .insert(bare_jid_string(&jid), title.clone());
-                return Some(FromPhone::Channel { jid, title });
+                match id.parse::<Jid>() {
+                    Ok(jid) => {
+                        let title = text("title").unwrap_or_default();
+                        self.channels
+                            .lock()
+                            .expect("channels")
+                            .insert(bare_jid_string(&jid), title.clone());
+                        return Some(FromPhone::Channel { jid, title });
+                    }
+                    Err(err) => {
+                        eprintln!("fake-phone: skipping invalid channel JID '{id}': {err}");
+                        continue;
+                    }
+                }
             } else if v["history"].is_object() {
                 if let Some(sync) = self.build_history_sync(&v["history"]) {
                     return Some(FromPhone::HistorySync(Box::new(sync)));
                 }
+                eprintln!("fake-phone: skipping invalid history line: {raw}");
             } else if v["channel_messages"].is_object() {
                 if let Some(messages) = self.build_channel_messages(&v["channel_messages"]) {
                     return Some(FromPhone::ChannelMessages { messages });
                 }
+                eprintln!("fake-phone: skipping invalid channel_messages line: {raw}");
             } else if v["message"].is_object() {
-                return self
-                    .message(&v["message"])
-                    .map(|m| FromPhone::Message(Box::new(m)));
+                if let Some(m) = self.message(&v["message"]) {
+                    return Some(FromPhone::Message(Box::new(m)));
+                }
+                eprintln!("fake-phone: skipping invalid message line: {raw}");
+            } else {
+                eprintln!("fake-phone: skipping unrecognized line: {raw}");
             }
         }
     }
@@ -428,12 +455,12 @@ impl PhoneLine {
         let is_from_me = m["from_me"] == true;
         let chat_str = bare_jid_string(&chat);
         let is_group = chat_str.ends_with("@g.us");
-        let is_channel = chat_str.ends_with("@newsletter");
         let sender: Jid = if let Some(s) = text("sender") {
             s.parse().ok()?
         } else if is_from_me {
             self.own.clone().unwrap_or_else(|| chat.clone())
-        } else if is_channel {
+        } else if !is_group {
+            // Private chats and channels default sender to chat when omitted.
             chat.clone()
         } else {
             return None;
