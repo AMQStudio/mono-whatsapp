@@ -1054,6 +1054,10 @@ impl InboundTranslator {
         {
             payload_json["sender_name"] = json!(name);
         }
+        // An account without a known number has an id of WhatsApp's own instead.
+        if let Some(number) = bare_jid_string(sender_jid).strip_suffix("@s.whatsapp.net") {
+            payload_json["sender_phone"] = json!(format!("+{number}"));
+        }
         if is_group {
             let bare_group = bare_jid_string(chat_jid);
             let title = self
