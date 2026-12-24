@@ -150,7 +150,7 @@ impl WhatsAppPluginConfig {
             "read_only = false\n\n",
             "# Send composing/paused chatstate indicators around chat.speak delivery.\n",
             "auto_typing_on_speak = true\n\n",
-            "# Automatically send read receipts for translated inbound WhatsApp messages.\n",
+            "# Send blue ticks when an assistant starts to answer; what nobody answers stays unread.\n",
             "auto_mark_read = true\n\n",
             "# Clock-skew grace window (seconds) before boot timestamp for dropping history messages.\n",
             "history_grace_secs = 15\n\n",

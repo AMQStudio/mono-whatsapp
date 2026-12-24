@@ -1,7 +1,7 @@
 //! Waist-2 [`BodyHandler`] implementation (`WhatsAppBody`) translating all 10 native
 //! WhatsApp capabilities into `WhatsAppTransport` operations.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::sync::{Arc, Mutex};
 
@@ -72,6 +72,18 @@ impl BlobLookup for MemoryBlobLookup {
 }
 
 /// Waist-2 `body-whatsapp` handler wrapping a [`WhatsAppTransport`].
+/// A message whose sender does not see blue ticks yet.
+#[derive(Debug, Clone)]
+pub struct UnreadMessage {
+    pub chat: Jid,
+    /// Only for groups.
+    pub sender: Option<Jid>,
+    pub id: String,
+}
+
+/// How many unread messages one place remembers.
+const UNREAD_PER_PLACE: usize = 100;
+
 pub struct WhatsAppBody<T: WhatsAppTransport = OfflineWhatsAppTransport> {
     body_id: BodyId,
     declared_places: BTreeSet<PlaceId>,
@@ -84,6 +96,8 @@ pub struct WhatsAppBody<T: WhatsAppTransport = OfflineWhatsAppTransport> {
     pending_approvals: PendingApprovalPromptMap,
     barge_in: BargeInToken,
     held_actions: HashSet<ActionId>,
+    /// Messages that are not marked as read yet, by the place they came to.
+    unread: BTreeMap<PlaceId, Vec<UnreadMessage>>,
     blob_lookup: Box<dyn BlobLookup + Send>,
     clock_now_ms: u64,
     live_mode: bool,
@@ -115,6 +129,7 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
             pending_approvals: PendingApprovalPromptMap::default(),
             barge_in: BargeInToken::new(),
             held_actions: HashSet::new(),
+            unread: BTreeMap::new(),
             blob_lookup: Box::new(MemoryBlobLookup::default()),
             clock_now_ms: 0,
             live_mode: false,
@@ -190,6 +205,29 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
         &mut self.pending_approvals
     }
 
+    /// Remembers a message until an assistant answers in its place. One that nobody answers stays
+    /// unread on the phone, so the owner does not miss it.
+    pub fn note_unread(&mut self, place: PlaceId, message: UnreadMessage) {
+        let waiting = self.unread.entry(place).or_default();
+        if waiting.len() == UNREAD_PER_PLACE {
+            waiting.remove(0);
+        }
+        waiting.push(message);
+    }
+
+    fn mark_place_read(&mut self, place: Option<&PlaceId>) {
+        let waiting = place.and_then(|place| self.unread.remove(place));
+        for message in waiting.unwrap_or_default() {
+            if let Err(err) = self.transport.mark_read(
+                &message.chat,
+                message.sender.as_ref(),
+                std::slice::from_ref(&message.id),
+            ) {
+                eprintln!("WhatsApp read receipt failed: {err}");
+            }
+        }
+    }
+
     /// Splits mutable transport access from read-only echo & pending-approval state for
     /// inbound event translation without cloning maps.
     pub fn inbound_context_mut(
@@ -232,6 +270,7 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
                 ));
             }
         };
+        self.mark_place_read(params.places.first());
         let context = build_outbound_context(
             req.reply_to_message_id.as_deref(),
             req.reply_to_participant.as_deref(),
@@ -252,7 +291,7 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
         let mut outcome = deliver_split_bubbles(
             params.action_id.clone(),
             params.capability_id.clone(),
-            &req.text,
+            &whatsapp_text(&req.text),
             self.bubble_cap,
             &mut sink,
             &self.barge_in,
@@ -323,6 +362,7 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
             },
             _ => None,
         };
+        self.mark_place_read(params.places.first());
         let target_key = wa::MessageKey {
             remote_jid: Some(chat.to_string()),
             from_me: req.from_me,
@@ -383,6 +423,7 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
                 ));
             }
         };
+        self.mark_place_read(params.places.first());
         match self.transport.send_chatstate(chat, state) {
             Ok(()) => Ok(done_result(
                 params,
@@ -855,6 +896,30 @@ fn render_approval_prompt_text(
         approve_emojis.join(" / "),
         deny_emojis.join(" / "),
     ));
+    lines.join("\n")
+}
+
+/// Writes Markdown the way WhatsApp does: `**bold**` as `*bold*`, a heading as a bold line. Code
+/// blocks stay as they are.
+fn whatsapp_text(text: &str) -> String {
+    let mut in_code = false;
+    let lines: Vec<String> = text
+        .split('\n')
+        .map(|line| {
+            if line.trim_start().starts_with("```") {
+                in_code = !in_code;
+                return line.to_owned();
+            }
+            if in_code {
+                return line.to_owned();
+            }
+            let title = line.trim_start_matches('#');
+            if title.len() < line.len() && title.starts_with(' ') {
+                return format!("*{}*", title.trim().replace("**", ""));
+            }
+            line.replace("**", "*").replace("~~", "~")
+        })
+        .collect();
     lines.join("\n")
 }
 

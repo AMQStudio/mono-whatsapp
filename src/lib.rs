@@ -10,7 +10,7 @@ pub mod inbound;
 pub mod transport;
 pub mod types;
 
-pub use body::{BlobLookup, MemoryBlobLookup, WhatsAppBody};
+pub use body::{BlobLookup, MemoryBlobLookup, UnreadMessage, WhatsAppBody};
 pub use config::{WhatsAppPluginConfig, default_session_db_path, resolve_state_dir_from_env};
 pub use inbound::{
     BlobStager, CachedPoll, GroupAudienceCache, InboundAction, InboundTranslator, MemoryBlobStager,

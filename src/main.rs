@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use body_whatsapp::{
     BlobStager, DEFAULT_BODY_ID, InboundAction, InboundTranslator, LiveWhatsAppTransport,
-    MemoryBlobLookup, WhatsAppBody, WhatsAppPluginConfig, WhatsAppTransport,
+    MemoryBlobLookup, UnreadMessage, WhatsAppBody, WhatsAppPluginConfig, WhatsAppTransport,
     resolve_state_dir_from_env,
 };
 use crossterm::event::{self, Event as CrosstermEvent, KeyCode, KeyEventKind, KeyModifiers};
@@ -1117,19 +1117,21 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
                             };
                             if let Some(InboundAction::PerceptEmit(ref percept)) = action {
                                 body_guard.register_place(percept.place.clone());
-                            }
-                            if auto_mark_read && action.is_some() {
-                                // whatsapp-rust: `sender` (the `participant` attr) is only valid
-                                // for group messages; 1:1 read receipts must omit it.
-                                let chat = &inbound.info.source.chat;
-                                let sender = whatsapp_rust::wacore_binary::JidExt::is_group(chat)
-                                    .then_some(&inbound.info.source.sender);
-                                if let Err(err) = body_guard.transport_mut().mark_read(
-                                    chat,
-                                    sender,
-                                    std::slice::from_ref(&inbound.info.id),
-                                ) {
-                                    eprintln!("WhatsApp read receipt failed: {err}");
+                                if auto_mark_read {
+                                    // whatsapp-rust: `sender` (the `participant` attr) is only
+                                    // valid for group messages.
+                                    let source = &inbound.info.source;
+                                    let is_group = whatsapp_rust::wacore_binary::JidExt::is_group(
+                                        &source.chat,
+                                    );
+                                    body_guard.note_unread(
+                                        percept.place.clone(),
+                                        UnreadMessage {
+                                            chat: source.chat.clone(),
+                                            sender: is_group.then(|| source.sender.clone()),
+                                            id: inbound.info.id.clone(),
+                                        },
+                                    );
                                 }
                             }
                             action
