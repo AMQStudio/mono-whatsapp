@@ -12,13 +12,13 @@ use monoharness_body_sdk::{
     Waist2Headers, sha256_hex,
 };
 use serde_json::{Value, json};
+use whatsapp_rust::Jid;
 use whatsapp_rust::wacore::poll::{
     PollVoteAddressing, PollVoteCiphertext, compute_option_hash, decrypt_poll_vote_with_fallback,
 };
 use whatsapp_rust::wacore::proto_helpers::MessageExt as _;
 use whatsapp_rust::wacore::types::events::InboundMessage;
 use whatsapp_rust::wacore_binary::JidExt as _;
-use whatsapp_rust::Jid;
 use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::transport::WhatsAppTransport;
@@ -221,7 +221,7 @@ impl PendingApprovalPromptMap {
 #[derive(Debug, Clone, PartialEq)]
 pub enum InboundAction {
     PerceptEmit(Box<PerceptEmitParams>),
-    ApprovalResolve(ApprovalResolveParams),
+    ApprovalResolve(Box<ApprovalResolveParams>),
 }
 
 /// Translates live `whatsapp-rust` [`InboundMessage`]s into Waist-2 `percept/emit` or
@@ -360,7 +360,11 @@ impl InboundTranslator {
         let base = inbound.message.get_base_message();
 
         if let Some(react) = base.reaction_message.as_option()
-            && let Some(emoji) = react.text.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Some(emoji) = react
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             && let Some(target_id) = react.key.as_option().and_then(|k| k.id.as_deref())
             && let Some(binding) = pending_approvals.get(target_id)
         {
@@ -372,17 +376,20 @@ impl InboundTranslator {
                 None
             };
             if let Some(approved) = approved {
-                return Some(InboundAction::ApprovalResolve(ApprovalResolveParams {
-                    headers: Waist2Headers::new(idempotency_key),
-                    action_id: ActionId::new(binding.action_id.clone()),
-                    h_act: HAct::new(binding.h_act.clone()),
-                    state_epoch: binding.state_epoch,
-                    approved,
-                    resolver: jid_to_actor(sender_jid),
-                    resolved_at_ms: Time::from_millis(msg_timestamp_ms),
-                    signature: None,
-                    out_of_band_channel: false,
-                }));
+                return Some(InboundAction::ApprovalResolve(Box::new(
+                    ApprovalResolveParams {
+                        headers: Waist2Headers::new(idempotency_key),
+                        action_id: ActionId::new(binding.action_id.clone()),
+                        h_act: HAct::new(binding.h_act.clone()),
+                        state_epoch: binding.state_epoch,
+                        approved,
+                        resolver: jid_to_actor(sender_jid),
+                        resolved_at_ms: Time::from_millis(msg_timestamp_ms),
+                        signature: None,
+                        out_of_band_channel: false,
+                        reason: None,
+                    },
+                )));
             }
         }
 
@@ -392,7 +399,9 @@ impl InboundTranslator {
         // The agent itself is always the audience member `soul`, never this bot's own WhatsApp
         // account: the same agent speaks on every adapter, so audiences of the same person's
         // chats on different adapters stay comparable under `VisibleScope`.
-        let own_actor = transport.own_jid().map(|own| jid_to_actor(&own.to_non_ad()));
+        let own_actor = transport
+            .own_jid()
+            .map(|own| jid_to_actor(&own.to_non_ad()));
         let audience = if is_group {
             let resolved = self.group_audience.resolve(chat_jid, &actor, transport);
             let mut set: BTreeSet<ActorId> = resolved
@@ -439,8 +448,14 @@ impl InboundTranslator {
         }
 
         let mut attachments = Vec::new();
-        let (payload_json, named_jids, reply_to_pid) =
-            self.extract_payload(inbound, base, &place, transport, blob_stager, &mut attachments)?;
+        let (payload_json, named_jids, reply_to_pid) = self.extract_payload(
+            inbound,
+            base,
+            &place,
+            transport,
+            blob_stager,
+            &mut attachments,
+        )?;
 
         let payload_bytes = serde_json::to_vec(&payload_json).ok()?;
         let length = payload_bytes.len() as u64;
@@ -903,6 +918,7 @@ fn stage_or_inline_media(
                     byte_len,
                     expires_at_ms: put.expires_at_ms,
                     embed_model_ver: "raw-media-v1".to_owned(),
+                    filename: None,
                 });
                 json!({
                     "custody": "blob_ref",

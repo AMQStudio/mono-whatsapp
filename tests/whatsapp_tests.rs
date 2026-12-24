@@ -33,12 +33,7 @@ use whatsapp_rust::wacore::types::message::{MessageInfo, MessageSource};
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{Jid, buffa};
 
-fn exec_params(
-    action_id: &str,
-    cap: &str,
-    place: &str,
-    payload: Vec<u8>,
-) -> ActionExecuteParams {
+fn exec_params(action_id: &str, cap: &str, place: &str, payload: Vec<u8>) -> ActionExecuteParams {
     ActionExecuteParams {
         headers: Waist2Headers::new(format!("idem-{action_id}")),
         action_id: ActionId::new(action_id),
@@ -866,7 +861,12 @@ fn runtime_enforces_idempotency_crash_journal_isolation_errors_and_blobs() {
     );
 
     // 4. Empty audience -> -32006 ERR_UNDECLARED_AUDIENCE
-    let mut empty_aud = exec_params("act-aud", CAP_CHAT_SPEAK, DEFAULT_SYSTEM_PLACE, b"x".to_vec());
+    let mut empty_aud = exec_params(
+        "act-aud",
+        CAP_CHAT_SPEAK,
+        DEFAULT_SYSTEM_PLACE,
+        b"x".to_vec(),
+    );
     empty_aud.audience = Audience::empty();
     let aud_req = Waist2Request::new(Some(RpcId::Int(4)), Waist2Method::ActionExecute, empty_aud);
     let aud_resp: Waist2Response<ActionExecuteResult> = serde_json::from_str(
@@ -900,9 +900,18 @@ fn runtime_enforces_idempotency_crash_journal_isolation_errors_and_blobs() {
     assert_eq!(f_res.receipt.unwrap().outcome, ReceiptOutcome::Refused);
 
     // 6. Held action + approval/resolve
-    let mut held_params = exec_params("act-held", CAP_CHAT_DELETE, DEFAULT_SYSTEM_PLACE, b"hold".to_vec());
+    let mut held_params = exec_params(
+        "act-held",
+        CAP_CHAT_DELETE,
+        DEFAULT_SYSTEM_PLACE,
+        b"hold".to_vec(),
+    );
     held_params.h_act = Some(HAct::new("blake3:hold-01"));
-    let held_req = Waist2Request::new(Some(RpcId::Int(6)), Waist2Method::ActionExecute, held_params);
+    let held_req = Waist2Request::new(
+        Some(RpcId::Int(6)),
+        Waist2Method::ActionExecute,
+        held_params,
+    );
     let held_resp: Waist2Response<ActionExecuteResult> = serde_json::from_str(
         &rt2.dispatch_line(&serde_json::to_string(&held_req).unwrap(), &mut body2)
             .unwrap(),
@@ -926,6 +935,7 @@ fn runtime_enforces_idempotency_crash_journal_isolation_errors_and_blobs() {
             resolved_at_ms: Time::from_millis(2_000),
             signature: None,
             out_of_band_channel: false,
+            reason: None,
         },
     );
     let app_wire = serde_json::to_string(&approve_req).unwrap();
@@ -960,12 +970,13 @@ fn runtime_enforces_idempotency_crash_journal_isolation_errors_and_blobs() {
         DEFAULT_SYSTEM_PLACE,
         b"delivery-timing-probe".to_vec(),
     );
-    probe
-        .headers
-        .meta
-        .insert("org.monoharness.delivery_probe".to_owned(), MetaValue::Bool(true));
+    probe.headers.meta.insert(
+        "org.monoharness.delivery_probe".to_owned(),
+        MetaValue::Bool(true),
+    );
     let probe_res = body2.execute(probe).unwrap();
-    let detail: Value = serde_json::from_str(probe_res.receipt.unwrap().detail.as_deref().unwrap()).unwrap();
+    let detail: Value =
+        serde_json::from_str(probe_res.receipt.unwrap().detail.as_deref().unwrap()).unwrap();
     assert_eq!(detail["d_art_ms"], 0);
     assert_eq!(detail["working_cue_ms"], 1_000);
     assert_eq!(detail["progress_note_ms"], 10_000);
@@ -1097,7 +1108,10 @@ deny_emojis = ["🛑", "🚫"]
     let resp: Waist2Response<Value> = serde_json::from_str(lines[0]).unwrap();
     assert!(resp.error.is_none());
     assert_eq!(
-        resp.result.unwrap()["capabilities"].as_array().unwrap().len(),
+        resp.result.unwrap()["capabilities"]
+            .as_array()
+            .unwrap()
+            .len(),
         10
     );
 }
@@ -1398,14 +1412,7 @@ fn inbound_reaction_translates_bound_approval_prompts_and_preserves_normal_react
     );
     let (transport, echo_reg, pending) = body.inbound_context_mut();
     match translator
-        .translate_inbound_action(
-            &removed,
-            transport,
-            echo_reg,
-            pending,
-            &mut stager,
-            "k-rm",
-        )
+        .translate_inbound_action(&removed, transport, echo_reg, pending, &mut stager, "k-rm")
         .unwrap()
     {
         InboundAction::PerceptEmit(percept) => {
@@ -1446,7 +1453,13 @@ fn inbound_reaction_translates_bound_approval_prompts_and_preserves_normal_react
     }
 }
 
-fn lid_inbound(chat: &str, sender: &str, alt: Option<&str>, is_group: bool, ts_ms: i64) -> InboundMessage {
+fn lid_inbound(
+    chat: &str,
+    sender: &str,
+    alt: Option<&str>,
+    is_group: bool,
+    ts_ms: i64,
+) -> InboundMessage {
     let mut info = MessageInfo {
         id: format!("lid-{ts_ms}"),
         timestamp: Utc.timestamp_millis_opt(ts_ms).unwrap(),
@@ -1592,7 +1605,11 @@ fn status_json_reports_needs_pairing_without_a_session_and_opens_no_network() {
         .args(["status", "--json"])
         .output()
         .expect("run status");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let v: Value = serde_json::from_slice(&out.stdout).expect("json on stdout");
     assert_eq!(v["ready"], json!(false));
     assert_eq!(v["needs"], json!(["pairing"]));

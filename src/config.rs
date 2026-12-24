@@ -160,7 +160,12 @@ impl WhatsAppPluginConfig {
     /// `MONOHARNESS_PLUGIN_STATE_DIR`, `XDG_DATA_HOME`, and `~/.local/share`.
     #[must_use]
     pub fn resolve_db_path(&self) -> PathBuf {
-        if let Some(custom) = self.db_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(custom) = self
+            .db_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return expand_tilde(custom);
         }
         default_session_db_path()

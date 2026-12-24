@@ -20,8 +20,7 @@ use crossterm::event::{self, Event as CrosstermEvent, KeyCode, KeyEventKind, Key
 use crossterm::tty::IsTty;
 use monoharness_body_kit::PersistentBodyRuntime;
 use monoharness_body_sdk::{
-    BlobPutResult, BodyId, InboundFrame, OutboundBuilder, RpcId, Waist2Response,
-    parse_inbound_line,
+    BlobPutResult, BodyId, InboundFrame, OutboundBuilder, RpcId, Waist2Response, parse_inbound_line,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -876,7 +875,11 @@ async fn run_live_stdio(
             render_pair_code_to_stderr(&code, timeout);
         })
         .on_event_for(
-            &[EventKind::Messages, EventKind::Connected, EventKind::LoggedOut],
+            &[
+                EventKind::Messages,
+                EventKind::Connected,
+                EventKind::LoggedOut,
+            ],
             move |event, _client| {
                 let tx = wa_event_tx.clone();
                 async move {
@@ -932,7 +935,11 @@ async fn run_live_stdio(
             mirror_blob_put_if_present(&line, &rpc_blob_lookup);
             let is_shutdown = serde_json::from_str::<Value>(&line)
                 .ok()
-                .and_then(|v| v.get("method").and_then(Value::as_str).map(ToOwned::to_owned))
+                .and_then(|v| {
+                    v.get("method")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
                 .is_some_and(|m| m == "body/shutdown");
 
             let out = {
@@ -1006,9 +1013,8 @@ async fn run_live_stdio(
                                 // whatsapp-rust: `sender` (the `participant` attr) is only valid
                                 // for group messages; 1:1 read receipts must omit it.
                                 let chat = &inbound.info.source.chat;
-                                let sender =
-                                    whatsapp_rust::wacore_binary::JidExt::is_group(chat)
-                                        .then_some(&inbound.info.source.sender);
+                                let sender = whatsapp_rust::wacore_binary::JidExt::is_group(chat)
+                                    .then_some(&inbound.info.source.sender);
                                 if let Err(err) = body_guard.transport_mut().mark_read(
                                     chat,
                                     sender,
@@ -1237,11 +1243,8 @@ mod tests {
             }
         );
 
-        let json_cmd = parse_cli_args(
-            &["pair".to_owned(), "--json".to_owned()],
-            &cfg,
-        )
-        .expect("pair --json args");
+        let json_cmd = parse_cli_args(&["pair".to_owned(), "--json".to_owned()], &cfg)
+            .expect("pair --json args");
         assert_eq!(
             json_cmd,
             CliCommand::Pair {
@@ -1281,8 +1284,7 @@ mod tests {
     #[test]
     fn format_qr_for_terminal_uses_crlf_quiet_zone_and_high_contrast_ansi() {
         let payload = "2@example-whatsapp-pairing-payload";
-        let rendered =
-            format_qr_for_terminal(payload, Duration::from_secs(60)).expect("qr render");
+        let rendered = format_qr_for_terminal(payload, Duration::from_secs(60)).expect("qr render");
 
         assert!(rendered.contains("valid for 60s"));
         assert!(!rendered.contains("QR raw:"));
@@ -1385,9 +1387,7 @@ mod tests {
         let db_path = dir.path().join("missing.db");
         let report = readiness_report(&db_path).await;
         assert_eq!(report["ready"].as_bool(), Some(false));
-        let steps = report["setup_steps"]
-            .as_array()
-            .expect("setup_steps array");
+        let steps = report["setup_steps"].as_array().expect("setup_steps array");
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0]["id"].as_str(), Some("pair"));
         assert_eq!(steps[0]["kind"].as_str(), Some("subprocess_stream"));
