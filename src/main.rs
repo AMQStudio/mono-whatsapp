@@ -972,6 +972,16 @@ enum ServeEvent {
     ChannelMessages(Vec<ChannelMessage>),
 }
 
+/// Ends the plugin after the phone removed this device: its session can never be used again, and
+/// without it `status` says that a device must be linked.
+fn end_unlinked(db_path: &Path) -> ! {
+    if let Err(err) = remove_sqlite_files(db_path) {
+        eprintln!("the ended WhatsApp session was not removed: {err}");
+    }
+    eprintln!("WhatsApp removed this device: link it again");
+    std::process::exit(1);
+}
+
 /// The same as [`run_live_stdio`], with a phone at a local address in place of WhatsApp's servers.
 #[cfg(feature = "fake-phone")]
 async fn run_with_fake_phone(
@@ -989,9 +999,12 @@ async fn run_with_fake_phone(
     let (phone, mut line) = call(address, &hello, own)?;
     let (live_tx, live_rx) = std::sync::mpsc::channel::<ServeEvent>();
     let (history_tx, history_rx) = std::sync::mpsc::channel::<ServeEvent>();
+    let state_dir = effective_state_dir(db_path);
+    let session = db_path.to_owned();
     std::thread::spawn(move || {
         while let Some(happened) = line.next() {
             match happened {
+                FromPhone::LoggedOut => end_unlinked(&session),
                 FromPhone::Message(m) => {
                     let event = Event::Messages(
                         whatsapp_rust::types::events::MessageBatch::builder()
@@ -1028,7 +1041,6 @@ async fn run_with_fake_phone(
             }
         }
     });
-    let state_dir = effective_state_dir(db_path);
     serve(
         phone,
         live_rx,
@@ -1116,6 +1128,7 @@ async fn run_live_stdio(
     if !config.history {
         builder = builder.skip_history_sync();
     }
+    let session = db_path.clone();
     let bot = builder
         .on_qr_code(|code, timeout| async move {
             render_qr_to_stderr(&code, timeout);
@@ -1128,9 +1141,17 @@ async fn run_live_stdio(
                 EventKind::Messages,
                 EventKind::Connected,
                 EventKind::LoggedOut,
+                EventKind::ConnectFailure,
                 EventKind::HistorySync,
             ],
             move |event, _client| {
+                match &*event {
+                    Event::LoggedOut(_) => end_unlinked(&session),
+                    Event::ConnectFailure(why) if why.reason.is_logged_out() => {
+                        end_unlinked(&session)
+                    }
+                    _ => {}
+                }
                 let live_tx = live_tx.clone();
                 let history_tx = history_tx.clone();
                 async move {
@@ -1492,9 +1513,6 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
                                 }
                             }
                         }
-                    }
-                    Event::LoggedOut(info) => {
-                        eprintln!("WhatsApp session logged out: {:?}", info.reason);
                     }
                     Event::Messages(batch) => {
                         let mut sorted: Vec<_> = batch.iter().collect();

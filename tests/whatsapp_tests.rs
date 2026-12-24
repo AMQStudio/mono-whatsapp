@@ -2478,6 +2478,8 @@ fn fake_phone_supports_history_groups_channels_media_stickers_reactions_edits_re
                 assert_eq!(j["history"], true);
                 assert_eq!(j["chat_title"], "Grup Uji");
                 assert_eq!(j["sender_name"], "Siti");
+                let phone = j["sender_phone"].as_str().expect("sender_phone");
+                assert!(phone.starts_with("+62") && !phone.contains('@'), "{phone}");
                 saw_history = true;
             }
             FromPhone::ChannelMessages { messages } => {
