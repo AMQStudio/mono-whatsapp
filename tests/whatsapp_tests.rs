@@ -12,8 +12,8 @@ use body_whatsapp::{
     CAP_CHAT_TYPING, DEFAULT_BUBBLE_CAP, DEFAULT_SYSTEM_PLACE, INLINE_ATTACHMENT_CAP_BYTES,
     InboundAction, InboundTranslator, MediaKind, MemoryBlobLookup, MemoryBlobStager,
     OfflineWhatsAppTransport, PendingApprovalBinding, PendingApprovalPromptMap, READ_ONLY,
-    RecordedOutboundAction, WhatsAppBody, WhatsAppPluginConfig, WhatsAppTransport as _,
-    default_body_id, default_system_place, jid_to_actor, jid_to_place,
+    RecordedOutboundAction, UnreadMessage, WhatsAppBody, WhatsAppPluginConfig,
+    WhatsAppTransport as _, default_body_id, default_system_place, jid_to_actor, jid_to_place,
 };
 use monoharness_body_kit::{EchoRegistry, PersistentBodyRuntime};
 use monoharness_body_sdk::{
@@ -1843,4 +1843,42 @@ fn a_read_only_number_is_read_and_nothing_leaves_it() {
         assert_eq!(payload["chat_title"].as_str(), group.then_some("Kelas A"));
     }
     assert!(body.transport().recorded.is_empty());
+}
+
+#[test]
+fn only_an_answered_chat_is_marked_read_and_markdown_becomes_whatsapp_text() {
+    let mut body = WhatsAppBody::offline(default_body_id());
+    let place = |number: &str| PlaceId::new(format!("wa:dm:{number}@s.whatsapp.net"));
+    for (number, id) in [("628111", "A1"), ("628111", "A2"), ("628222", "B1")] {
+        body.note_unread(
+            place(number),
+            UnreadMessage {
+                chat: format!("{number}@s.whatsapp.net").parse().unwrap(),
+                sender: None,
+                id: id.to_owned(),
+            },
+        );
+    }
+    let text = "## Harga\n**Cuci AC** 75rb\n```\n**kode**\n```";
+    body.execute(exec_params(
+        "act-1",
+        CAP_CHAT_SPEAK,
+        "wa:dm:628111@s.whatsapp.net",
+        serde_json::to_vec(&json!({ "text": text })).unwrap(),
+    ))
+    .unwrap();
+    let recorded = &body.transport().recorded;
+    let read: Vec<String> = recorded
+        .iter()
+        .filter_map(|action| match action {
+            RecordedOutboundAction::MarkRead { message_ids, .. } => Some(message_ids.concat()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(read, ["A1", "A2"]);
+    assert!(recorded.iter().any(|action| matches!(
+        action,
+        RecordedOutboundAction::Text { text, .. }
+            if text.starts_with("*Harga*\n*Cuci AC* 75rb\n```\n**kode**")
+    )));
 }

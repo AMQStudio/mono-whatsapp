@@ -26,7 +26,7 @@ Pairing (interactive, unchanged):
 
 ## Configuration
 
-- Config file: `MONOHARNESS_PLUGIN_CONFIG` (auto-generates a commented default `whatsapp.toml`; `auto_mark_read` defaults to `true`).
+- Config file: `MONOHARNESS_PLUGIN_CONFIG` (auto-generates a commented default `whatsapp.toml`; `auto_mark_read` defaults to `true`: a message gets blue ticks when an assistant starts to answer it, and one that nobody answers stays unread).
 - State/session: `MONOHARNESS_PLUGIN_STATE_DIR` (fallback `MONOHARNESS_BODY_STATE_DIR` via `monoharness-body-kit`); SQLite session at `$MONOHARNESS_PLUGIN_STATE_DIR/session.db` unless overridden in config.
 - Capability metadata (`kind`, `spill`, `label`) is declared in `mono.plugin.toml`.
 
