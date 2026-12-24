@@ -54,15 +54,30 @@ pub fn bare_jid_string(jid: &Jid) -> String {
 }
 
 /// Converts a WhatsApp chat [`Jid`] into a normalized Waist-2 [`PlaceId`]:
+/// - Channel / newsletter (`@newsletter`): `wa:channel:<bare_jid>` (read-only)
 /// - Group (`@g.us`): `wa:group:<bare_jid>`
 /// - DM: `wa:dm:<bare_jid>`
 #[must_use]
 pub fn jid_to_place(jid: &Jid) -> PlaceId {
     let bare = bare_jid_string(jid);
-    if jid.is_group() {
+    if jid.is_newsletter() {
+        PlaceId::new(format!("wa:channel:{bare}"))
+    } else if jid.is_group() {
         PlaceId::new(format!("wa:group:{bare}"))
     } else {
         PlaceId::new(format!("wa:dm:{bare}"))
+    }
+}
+
+/// Returns the contract `chat_kind` label (`"dm"`, `"group"`, or `"channel"`) for `jid`.
+#[must_use]
+pub fn chat_kind_for_jid(jid: &Jid) -> &'static str {
+    if jid.is_newsletter() {
+        "channel"
+    } else if jid.is_group() {
+        "group"
+    } else {
+        "dm"
     }
 }
 

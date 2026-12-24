@@ -7,18 +7,24 @@ pub mod config;
 #[cfg(feature = "fake-phone")]
 pub mod fake_phone;
 pub mod inbound;
+pub mod seen;
 pub mod transport;
 pub mod types;
 
 pub use body::{BlobLookup, MemoryBlobLookup, UnreadMessage, WhatsAppBody};
-pub use config::{WhatsAppPluginConfig, default_session_db_path, resolve_state_dir_from_env};
+pub use config::{
+    DEFAULT_HISTORY_DAYS, DEFAULT_HISTORY_PER_CHAT, OFFLINE_HISTORY_THRESHOLD_MS,
+    WhatsAppPluginConfig, default_session_db_path, resolve_state_dir_from_env,
+};
 pub use inbound::{
     BlobStager, CachedPoll, GroupAudienceCache, InboundAction, InboundTranslator, MemoryBlobStager,
     PendingApprovalBinding, PendingApprovalPromptMap, PollSecretCache,
 };
+pub use seen::{EMITTED_LOG_FILENAME, EmittedLog};
 pub use transport::{
-    Guarded, LiveWhatsAppTransport, OfflineWhatsAppTransport, PreparedMedia, PreparedSticker,
-    READ_ONLY, RecordedOutboundAction, WhatsAppTransport,
+    ChannelInfo, ChannelMessage, GroupSummary, Guarded, LiveWhatsAppTransport,
+    OfflineWhatsAppTransport, PreparedMedia, PreparedSticker, READ_ONLY, RecordedOutboundAction,
+    WhatsAppTransport,
 };
 pub use types::{
     ApprovalPromptRequest, CAP_APPROVAL_PROMPT, CAP_CHAT_DELETE, CAP_CHAT_EDIT, CAP_CHAT_MARK_READ,
@@ -26,7 +32,7 @@ pub use types::{
     CAP_CHAT_TYPING, DEFAULT_BODY_ID, DEFAULT_BUBBLE_CAP, DEFAULT_SYSTEM_PLACE, DeleteRequest,
     EditRequest, INLINE_ATTACHMENT_CAP_BYTES, MarkReadRequest, MediaAttachmentInput, MediaKind,
     PRE_BOOT_GRACE_MS, ReactRequest, SendMediaRequest, SendPollRequest, SendStickerRequest,
-    SpeakRequest, TypingRequest, bare_jid_string, build_whatsapp_capabilities, default_body_id,
-    default_system_place, is_owned_whatsapp_place, jid_to_actor, jid_to_place,
+    SpeakRequest, TypingRequest, bare_jid_string, build_whatsapp_capabilities, chat_kind_for_jid,
+    default_body_id, default_system_place, is_owned_whatsapp_place, jid_to_actor, jid_to_place,
     normalize_declared_places, parse_user_jid, place_to_jid,
 };

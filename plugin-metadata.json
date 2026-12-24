@@ -74,10 +74,40 @@
         "id": "Jendela Toleransi Riwayat (Detik)"
       },
       "description": {
-        "en": "Clock-skew grace window in seconds before boot timestamp for dropping stale history messages.",
-        "id": "Jendela toleransi selisih waktu dalam detik sebelum waktu mulai untuk mengabaikan pesan lama."
+        "en": "Clock-skew grace window in seconds before boot timestamp for classifying history messages.",
+        "id": "Jendela toleransi selisih waktu dalam detik sebelum waktu mulai untuk mengklasifikasikan pesan lama."
       },
       "default": 15,
+      "required": false,
+      "secret": false
+    },
+    {
+      "key": "history_days",
+      "type": "number",
+      "label": {
+        "en": "History Days",
+        "id": "Hari Riwayat"
+      },
+      "description": {
+        "en": "Number of days of WhatsApp history to emit after linking (0 switches history off).",
+        "id": "Jumlah hari riwayat WhatsApp yang dikirim setelah ditautkan (0 mematikan riwayat)."
+      },
+      "default": 30,
+      "required": false,
+      "secret": false
+    },
+    {
+      "key": "history_per_chat",
+      "type": "number",
+      "label": {
+        "en": "History Per Chat",
+        "id": "Riwayat per Chat"
+      },
+      "description": {
+        "en": "Maximum number of historical messages emitted per chat, oldest first.",
+        "id": "Jumlah maksimum pesan lama yang dikirim per chat, dimulai dari yang terlama."
+      },
+      "default": 100,
       "required": false,
       "secret": false
     },
@@ -116,7 +146,7 @@
     "en": {
       "display_name": "WhatsApp",
       "summary": "Talk with your assistant from WhatsApp on the phone you already carry.",
-      "description": "Connects a paired WhatsApp session so people can chat with the assistant in direct messages and groups, exchanging text, media, stickers, reactions and poll votes.",
+      "description": "Connects a paired WhatsApp session so people can chat with the assistant in direct messages and groups, exchanging text, media, stickers, reactions and poll votes. Imports chat history after linking (configurable retention, no duplicate emits) and reads followed channels read-only.",
       "setup_guidance": "Pair once with QR code or phone number using the body-whatsapp pair command; the session stays on this device afterwards.",
       "permissions": "Only paired chats can reach the assistant. Unknown senders are pseudonymized until linked to a known person, and the assistant never speaks in the system channel.",
       "labels": {
@@ -134,7 +164,7 @@
     "id": {
       "display_name": "WhatsApp",
       "summary": "Ngobrol dengan asisten kamu dari WhatsApp di ponsel yang sudah kamu bawa.",
-      "description": "Menghubungkan sesi WhatsApp yang sudah dipasangkan sehingga orang dapat mengobrol dengan asisten di pesan pribadi dan grup, bertukar teks, media, stiker, reaksi, dan suara polling.",
+      "description": "Menghubungkan sesi WhatsApp yang sudah dipasangkan sehingga orang dapat mengobrol dengan asisten di pesan pribadi dan grup, bertukar teks, media, stiker, reaksi, dan suara polling. Mengimpor riwayat chat setelah ditautkan (retensi dapat diatur, tanpa duplikat) dan membaca saluran yang diikuti secara hanya-baca.",
       "setup_guidance": "Pasangkan sekali dengan kode QR atau nomor telepon menggunakan perintah body-whatsapp pair; sesi tetap tersimpan di perangkat ini setelahnya.",
       "permissions": "Hanya chat yang dipasangkan yang dapat menjangkau asisten. Pengirim yang tidak dikenal disamarkan sampai terhubung dengan orang yang dikenal, dan asisten tidak pernah berbicara di kanal sistem.",
       "labels": {
