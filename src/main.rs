@@ -15,8 +15,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use body_whatsapp::ChannelMessage;
 use body_whatsapp::{
     BlobStager, DEFAULT_BODY_ID, EmittedLog, InboundAction, InboundTranslator,
-    LiveWhatsAppTransport, MemoryBlobLookup, UnreadMessage, WhatsAppBody, WhatsAppPluginConfig,
-    WhatsAppTransport, bare_jid_string, resolve_state_dir_from_env,
+    LiveWhatsAppTransport, MemoryBlobLookup, OnDemandLog, UnreadMessage, WhatsAppBody,
+    WhatsAppPluginConfig, WhatsAppTransport, bare_jid_string, jid_to_place,
+    resolve_state_dir_from_env,
 };
 use crossterm::event::{self, Event as CrosstermEvent, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::tty::IsTty;
@@ -35,8 +36,9 @@ use whatsapp_rust::wacore::types::events::{ConnectFailureReason, Event, EventKin
 const DEFAULT_PAIR_TIMEOUT_SECS: u64 = 120;
 const EXIT_CODE_TIMEOUT: i32 = 124;
 const EXIT_CODE_CANCELLED: i32 = 130;
-const HISTORY_BATCH_SIZE: usize = 10;
-const HISTORY_BATCH_PAUSE: Duration = Duration::from_millis(50);
+const HISTORY_ACK_TIMEOUT: Duration = Duration::from_secs(30);
+const HISTORY_IDLE_POLL: Duration = Duration::from_millis(50);
+const ON_DEMAND_HISTORY_COUNT: i32 = 100;
 const PENDING_HISTORY_DIR: &str = "pending_history";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -396,10 +398,18 @@ fn emit_pair_json(val: Value) {
     let _ = io::stdout().flush();
 }
 
-fn spool_history_sync(dir: &Path, sync: &whatsapp_rust::wacore::types::events::LazyHistorySync) {
+fn spool_history_sync(
+    dir: &Path,
+    sync: &whatsapp_rust::wacore::types::events::LazyHistorySync,
+) -> Option<PathBuf> {
+    if sync.sync_type()
+        == whatsapp_rust::waproto::whatsapp::history_sync::HistorySyncType::InitialStatusV3 as i32
+    {
+        return None;
+    }
     if let Err(err) = fs::create_dir_all(dir) {
         eprintln!("whatsapp: failed to create pending history dir: {err}");
-        return;
+        return None;
     }
     let name = format!(
         "{}-{}-{}-{}.bin",
@@ -412,12 +422,20 @@ fn spool_history_sync(dir: &Path, sync: &whatsapp_rust::wacore::types::events::L
     let tmp = dir.join(format!("{name}.tmp"));
     if let Err(err) = fs::write(&tmp, sync.compressed_bytes().as_ref()) {
         eprintln!("whatsapp: failed to spool history chunk: {err}");
-        return;
+        return None;
     }
-    let _ = fs::rename(&tmp, &path);
+    if fs::rename(&tmp, &path).is_err() {
+        return None;
+    }
+    Some(path)
 }
 
-fn drain_spooled_history(dir: &Path) -> Vec<whatsapp_rust::wacore::types::events::LazyHistorySync> {
+fn load_spooled_history(
+    dir: &Path,
+) -> Vec<(
+    PathBuf,
+    whatsapp_rust::wacore::types::events::LazyHistorySync,
+)> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -447,15 +465,17 @@ fn drain_spooled_history(dir: &Path) -> Vec<whatsapp_rust::wacore::types::events
             continue;
         };
         if let Ok(bytes) = fs::read(&path) {
-            out.push(whatsapp_rust::wacore::types::events::LazyHistorySync::new(
-                whatsapp_rust::bytes::Bytes::from(bytes),
-                decompressed_size,
-                sync_type,
-                chunk_order,
-                None,
+            out.push((
+                path,
+                whatsapp_rust::wacore::types::events::LazyHistorySync::new(
+                    whatsapp_rust::bytes::Bytes::from(bytes),
+                    decompressed_size,
+                    sync_type,
+                    chunk_order,
+                    None,
+                ),
             ));
         }
-        let _ = fs::remove_file(&path);
     }
     out
 }
@@ -476,7 +496,7 @@ async fn run_pair_command(
     timeout_secs: u64,
     fresh: bool,
     json_mode: bool,
-    history_days: u32,
+    history_enabled: bool,
 ) -> Result<PairOutcome, String> {
     ensure_parent_dir(&db_path)?;
     if fresh {
@@ -511,7 +531,7 @@ async fn run_pair_command(
 
     let spool_dir = effective_state_dir(&db_path).map(|d| d.join(PENDING_HISTORY_DIR));
     let mut builder = Bot::builder().with_backend(store);
-    if history_days == 0 {
+    if !history_enabled {
         builder = builder.skip_history_sync();
     }
     let mut builder = builder
@@ -543,10 +563,10 @@ async fn run_pair_command(
             async move {
                 match &*event {
                     Event::HistorySync(lazy) => {
-                        if history_days > 0
+                        if history_enabled
                             && let Some(ref dir) = spool_dir
                         {
-                            spool_history_sync(dir, lazy);
+                            let _ = spool_history_sync(dir, lazy);
                         }
                     }
                     Event::PairSuccess(_) => {
@@ -1093,7 +1113,7 @@ async fn run_live_stdio(
     let (history_tx, history_rx) = std::sync::mpsc::channel::<ServeEvent>();
 
     let mut builder = Bot::builder().with_backend(store);
-    if config.history_days == 0 {
+    if !config.history {
         builder = builder.skip_history_sync();
     }
     let bot = builder
@@ -1151,8 +1171,8 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
     let rt_handle = tokio::runtime::Handle::current();
     let blob_lookup = MemoryBlobLookup::default();
     let grace_ms = config.history_grace_secs.saturating_mul(1_000);
+    let history_enabled = config.history;
     let history_days = config.history_days;
-    let history_per_chat = config.history_per_chat;
     let auto_mark_read = config.auto_mark_read && !config.read_only;
     let read_only = config.read_only;
     let body = Arc::new(Mutex::new(
@@ -1186,6 +1206,7 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
     let rpc_runtime = Arc::clone(&runtime);
     let rpc_stdout = stdout_tx.clone();
     let rpc_blob_lookup = blob_lookup.clone();
+    let rpc_pending = Arc::clone(&pending_outbound);
     let rpc_worker = tokio::task::spawn_blocking(move || {
         let mut shutdown_tx = Some(shutdown_tx);
         while let Some(line) = rpc_rx.blocking_recv() {
@@ -1213,6 +1234,9 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
             }
 
             if is_shutdown {
+                if let Ok(mut map) = rpc_pending.lock() {
+                    map.clear();
+                }
                 if let Some(tx) = shutdown_tx.take() {
                     let _ = tx.send(());
                 }
@@ -1235,22 +1259,28 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
         let mut emitted_log = state_dir
             .as_deref()
             .map_or_else(EmittedLog::in_memory, EmittedLog::load_from_dir);
+        let mut on_demand_log = state_dir
+            .as_deref()
+            .map_or_else(OnDemandLog::in_memory, OnDemandLog::load_from_dir);
+        let pending_dir = state_dir.as_deref().map(|d| d.join(PENDING_HISTORY_DIR));
         let mut translator = InboundTranslator::new(boot_ts_ms)
             .with_grace_ms(grace_ms)
-            .with_history_limits(history_days, history_per_chat)
+            .with_history(history_enabled, history_days)
             .with_read_only(read_only);
         let mut stager = StdioBlobStager {
-            rt: ev_rt,
+            rt: ev_rt.clone(),
             outbound: Arc::clone(&ev_outbound),
             pending: Arc::clone(&ev_pending),
             stdout_tx: ev_stdout.clone(),
         };
         let mut seq: u64 = 0;
-        let mut pending_percepts: VecDeque<(
-            String,
-            String,
-            monoharness_body_sdk::PerceptEmitParams,
-        )> = VecDeque::new();
+
+        struct PendingChunk {
+            spool_path: Option<PathBuf>,
+            items: VecDeque<(String, String, monoharness_body_sdk::PerceptEmitParams)>,
+            failed: bool,
+        }
+        let mut pending_chunks: VecDeque<PendingChunk> = VecDeque::new();
 
         let send_percept = |percept: monoharness_body_sdk::PerceptEmitParams| {
             let req = {
@@ -1264,6 +1294,44 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
             };
             if let Ok(wire) = serde_json::to_string(&req) {
                 let _ = ev_stdout.blocking_send(wire);
+            }
+        };
+
+        let send_percept_and_wait = |percept: monoharness_body_sdk::PerceptEmitParams| -> bool {
+            let (req_id, wire) = {
+                let mut ob = ev_outbound.lock().expect("outbound lock");
+                let id = ob.next_rpc_id();
+                let req = monoharness_body_sdk::Waist2Request::new(
+                    Some(id.clone()),
+                    monoharness_body_sdk::Waist2Method::PerceptEmit,
+                    percept,
+                );
+                match serde_json::to_string(&req) {
+                    Ok(w) => (id, w),
+                    Err(_) => return false,
+                }
+            };
+            let (tx, rx) = oneshot::channel();
+            {
+                let Ok(mut map) = ev_pending.lock() else {
+                    return false;
+                };
+                map.insert(req_id.clone(), tx);
+            }
+            if ev_stdout.blocking_send(wire).is_err() {
+                if let Ok(mut map) = ev_pending.lock() {
+                    map.remove(&req_id);
+                }
+                return false;
+            }
+            match ev_rt.block_on(async { tokio::time::timeout(HISTORY_ACK_TIMEOUT, rx).await }) {
+                Ok(Ok(resp)) => resp.error.is_none(),
+                _ => {
+                    if let Ok(mut map) = ev_pending.lock() {
+                        map.remove(&req_id);
+                    }
+                    false
+                }
             }
         };
 
@@ -1282,41 +1350,78 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
             }
         };
 
-        // Enqueue any history sync chunks spooled during pairing.
-        if history_days > 0
-            && let Some(ref dir) = state_dir
-        {
-            for sync in drain_spooled_history(&dir.join(PENDING_HISTORY_DIR)) {
+        let maybe_request_older_history =
+            |sync_type: i32,
+             oldest_per_chat: Vec<body_whatsapp::OldestChatMessage>,
+             on_demand_log: &mut OnDemandLog| {
+                let is_recent = sync_type
+                    == whatsapp_rust::waproto::whatsapp::history_sync::HistorySyncType::Recent
+                        as i32;
+                if !history_enabled || !is_recent {
+                    return;
+                }
+                for anchor in oldest_per_chat {
+                    let key = bare_jid_string(&anchor.chat_jid);
+                    if on_demand_log.contains(&key) {
+                        continue;
+                    }
+                    let res = {
+                        let mut body_guard = ev_body.lock().expect("body lock");
+                        let (transport, _, _) = body_guard.inbound_context_mut();
+                        transport.fetch_message_history(
+                            &anchor.chat_jid,
+                            &anchor.msg_id,
+                            anchor.from_me,
+                            anchor.timestamp_ms,
+                            ON_DEMAND_HISTORY_COUNT,
+                        )
+                    };
+                    if res.is_ok() {
+                        on_demand_log.record(&key);
+                    }
+                }
+                let _ = on_demand_log.flush();
+            };
+
+        // Resume any history sync chunks persisted across restarts (files stay until fully acked).
+        if history_enabled && let Some(ref dir) = pending_dir {
+            for (path, sync) in load_spooled_history(dir) {
                 seq = seq.saturating_add(1);
                 let prefix = format!("wa-spool-{boot_ts_ms}-{seq}");
-                let percepts = {
+                let batch = {
                     let mut body_guard = ev_body.lock().expect("body lock");
                     let (transport, echo_reg, _) = body_guard.inbound_context_mut();
-                    translator.translate_history_sync(
+                    translator.translate_history_sync_batch(
                         &sync,
                         transport,
                         echo_reg,
-                        &mut emitted_log,
+                        &emitted_log,
                         &mut stager,
                         &prefix,
                     )
                 };
-                for p in percepts {
-                    pending_percepts.push_back((String::new(), String::new(), p));
+                maybe_request_older_history(
+                    sync.sync_type(),
+                    batch.oldest_per_chat,
+                    &mut on_demand_log,
+                );
+                if batch.percepts.is_empty() {
+                    let _ = fs::remove_file(&path);
+                } else {
+                    pending_chunks.push_back(PendingChunk {
+                        spool_path: Some(path),
+                        items: batch.percepts.into(),
+                        failed: false,
+                    });
                 }
             }
-            let _ = emitted_log.flush();
         }
 
         let handle_live = |ev: ServeEvent,
                            translator: &mut InboundTranslator,
                            emitted_log: &mut EmittedLog,
                            stager: &mut StdioBlobStager,
-                           pending_percepts: &mut VecDeque<(
-            String,
-            String,
-            monoharness_body_sdk::PerceptEmitParams,
-        )>,
+                           pending_chunks: &mut VecDeque<PendingChunk>,
                            seq: &mut u64| {
             match ev {
                 #[cfg(feature = "fake-phone")]
@@ -1337,18 +1442,27 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
                         };
                         for g in groups {
                             translator.set_group_title(&g.jid, g.title);
+                            translator.set_group_announcement(
+                                &g.jid,
+                                g.is_announcement,
+                                g.own_is_admin,
+                            );
+                            let place = jid_to_place(&g.jid);
+                            ev_body.lock().expect("body lock").set_group_write_access(
+                                &place,
+                                !g.is_announcement || g.own_is_admin,
+                            );
                             translator.group_audience.seed(&g.jid, g.participants);
                         }
                         for ch in channels {
                             translator.set_channel_title(&ch.jid, ch.title);
-                            let msgs = {
+                            let mut msgs = {
                                 let mut body_guard = ev_body.lock().expect("body lock");
                                 let (transport, _, _) = body_guard.inbound_context_mut();
                                 let _ = transport.subscribe_channel_live(&ch.jid);
-                                if history_days > 0 && history_per_chat > 0 {
-                                    let count = u32::try_from(history_per_chat).unwrap_or(100);
+                                if history_enabled {
                                     transport
-                                        .get_channel_messages(&ch.jid, count)
+                                        .get_channel_messages(&ch.jid, 0)
                                         .unwrap_or_default()
                                 } else {
                                     Vec::new()
@@ -1357,11 +1471,11 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
                             if !msgs.is_empty() {
                                 *seq = seq.saturating_add(1);
                                 let prefix = format!("wa-chan-{boot_ts_ms}-{}", *seq);
-                                let percepts = {
+                                let items = {
                                     let mut body_guard = ev_body.lock().expect("body lock");
                                     let (transport, echo_reg, _) = body_guard.inbound_context_mut();
-                                    translator.translate_channel_messages(
-                                        msgs,
+                                    translator.translate_channel_messages_batch(
+                                        &mut msgs,
                                         transport,
                                         echo_reg,
                                         emitted_log,
@@ -1369,12 +1483,15 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
                                         &prefix,
                                     )
                                 };
-                                for p in percepts {
-                                    pending_percepts.push_back((String::new(), String::new(), p));
+                                if !items.is_empty() {
+                                    pending_chunks.push_back(PendingChunk {
+                                        spool_path: None,
+                                        items: items.into(),
+                                        failed: false,
+                                    });
                                 }
                             }
                         }
-                        let _ = emitted_log.flush();
                     }
                     Event::LoggedOut(info) => {
                         eprintln!("WhatsApp session logged out: {:?}", info.reason);
@@ -1429,6 +1546,7 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
                                         && !is_history
                                         && !inbound.info.source.is_from_me
                                         && !is_channel
+                                        && !percept.addressees.is_empty()
                                     {
                                         // whatsapp-rust: `sender` (the `participant` attr) is only
                                         // valid for group messages.
@@ -1470,7 +1588,7 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
 
         let mut live_closed = false;
         let mut history_closed = false;
-        while !live_closed || !history_closed || !pending_percepts.is_empty() {
+        while !live_closed || !history_closed || !pending_chunks.is_empty() {
             // Drain all ready live events first so they always pass ahead of history.
             while let Ok(ev) = live_rx.try_recv() {
                 handle_live(
@@ -1478,59 +1596,77 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
                     &mut translator,
                     &mut emitted_log,
                     &mut stager,
-                    &mut pending_percepts,
+                    &mut pending_chunks,
                     &mut seq,
                 );
             }
 
-            // Pull queued history items when we don't already have a batch waiting.
-            if pending_percepts.is_empty() && !history_closed {
+            // Pull queued history items when no chunk is waiting.
+            if pending_chunks.is_empty() && !history_closed {
                 match history_rx.try_recv() {
                     Ok(ServeEvent::Wa(event)) => {
                         if let Event::HistorySync(lazy) = &*event
-                            && history_days > 0
+                            && history_enabled
                         {
+                            let spool_path = pending_dir
+                                .as_deref()
+                                .and_then(|dir| spool_history_sync(dir, lazy));
                             seq = seq.saturating_add(1);
                             let prefix = format!("wa-hist-{boot_ts_ms}-{seq}");
-                            let percepts = {
+                            let batch = {
                                 let mut body_guard = ev_body.lock().expect("body lock");
                                 let (transport, echo_reg, _) = body_guard.inbound_context_mut();
-                                translator.translate_history_sync(
+                                translator.translate_history_sync_batch(
                                     lazy,
                                     transport,
                                     echo_reg,
-                                    &mut emitted_log,
+                                    &emitted_log,
                                     &mut stager,
                                     &prefix,
                                 )
                             };
-                            for p in percepts {
-                                pending_percepts.push_back((String::new(), String::new(), p));
+                            maybe_request_older_history(
+                                lazy.sync_type(),
+                                batch.oldest_per_chat,
+                                &mut on_demand_log,
+                            );
+                            if batch.percepts.is_empty() {
+                                if let Some(path) = spool_path {
+                                    let _ = fs::remove_file(path);
+                                }
+                            } else {
+                                pending_chunks.push_back(PendingChunk {
+                                    spool_path,
+                                    items: batch.percepts.into(),
+                                    failed: false,
+                                });
                             }
-                            let _ = emitted_log.flush();
                         }
                     }
                     #[cfg(feature = "fake-phone")]
-                    Ok(ServeEvent::ChannelMessages(msgs)) => {
-                        if history_days > 0 {
+                    Ok(ServeEvent::ChannelMessages(mut msgs)) => {
+                        if history_enabled {
                             seq = seq.saturating_add(1);
                             let prefix = format!("wa-chan-{boot_ts_ms}-{seq}");
-                            let percepts = {
+                            let items = {
                                 let mut body_guard = ev_body.lock().expect("body lock");
                                 let (transport, echo_reg, _) = body_guard.inbound_context_mut();
-                                translator.translate_channel_messages(
-                                    msgs,
+                                translator.translate_channel_messages_batch(
+                                    &mut msgs,
                                     transport,
                                     echo_reg,
-                                    &mut emitted_log,
+                                    &emitted_log,
                                     &mut stager,
                                     &prefix,
                                 )
                             };
-                            for p in percepts {
-                                pending_percepts.push_back((String::new(), String::new(), p));
+                            if !items.is_empty() {
+                                pending_chunks.push_back(PendingChunk {
+                                    spool_path: None,
+                                    items: items.into(),
+                                    failed: false,
+                                });
                             }
-                            let _ = emitted_log.flush();
                         }
                     }
                     #[cfg(feature = "fake-phone")]
@@ -1542,28 +1678,23 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
                 }
             }
 
-            if !pending_percepts.is_empty() {
-                for _ in 0..HISTORY_BATCH_SIZE {
-                    if let Some((_, _, p)) = pending_percepts.pop_front() {
-                        send_percept(p);
+            // Emit exactly ONE history percept at a time and wait for the app's answer.
+            if let Some(chunk) = pending_chunks.front_mut() {
+                if let Some((chat_key, msg_id, percept)) = chunk.items.pop_front() {
+                    let acked = send_percept_and_wait(percept);
+                    if acked {
+                        emitted_log.record(&chat_key, &msg_id);
+                        let _ = emitted_log.flush();
                     } else {
-                        break;
+                        chunk.failed = true;
                     }
                 }
-                if !pending_percepts.is_empty() && !live_closed {
-                    match live_rx.recv_timeout(HISTORY_BATCH_PAUSE) {
-                        Ok(ev) => handle_live(
-                            ev,
-                            &mut translator,
-                            &mut emitted_log,
-                            &mut stager,
-                            &mut pending_percepts,
-                            &mut seq,
-                        ),
-                        Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => {
-                            live_closed = true;
-                        }
+                if chunk.items.is_empty() {
+                    let finished = pending_chunks.pop_front().expect("front chunk");
+                    if !finished.failed
+                        && let Some(path) = finished.spool_path
+                    {
+                        let _ = fs::remove_file(path);
                     }
                 }
                 continue;
@@ -1571,18 +1702,18 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
 
             if live_closed {
                 if !history_closed {
-                    std::thread::sleep(HISTORY_BATCH_PAUSE);
+                    std::thread::sleep(HISTORY_IDLE_POLL);
                 }
                 continue;
             }
 
-            match live_rx.recv_timeout(HISTORY_BATCH_PAUSE) {
+            match live_rx.recv_timeout(HISTORY_IDLE_POLL) {
                 Ok(ev) => handle_live(
                     ev,
                     &mut translator,
                     &mut emitted_log,
                     &mut stager,
-                    &mut pending_percepts,
+                    &mut pending_chunks,
                     &mut seq,
                 ),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -1592,6 +1723,7 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
             }
         }
         let _ = emitted_log.flush();
+        let _ = on_demand_log.flush();
     });
 
     // Read stdin NDJSON frames and route requests vs responses.
@@ -1687,7 +1819,7 @@ fn main() {
                 timeout_secs,
                 fresh,
                 json_mode,
-                config.history_days,
+                config.history,
             )) {
                 Ok(PairOutcome::Connected) => {}
                 Ok(PairOutcome::Cancelled) => std::process::exit(EXIT_CODE_CANCELLED),

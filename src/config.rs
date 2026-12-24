@@ -12,10 +12,10 @@ use serde::{Deserialize, Serialize};
 pub const CONFIG_VERSION: u32 = 1;
 /// Default clock-skew grace window (in seconds) before boot timestamp.
 pub const DEFAULT_HISTORY_GRACE_SECS: u64 = 15;
-/// Default number of days of WhatsApp history to emit (0 disables history sync).
-pub const DEFAULT_HISTORY_DAYS: u32 = 30;
-/// Default maximum number of historical messages emitted per chat.
-pub const DEFAULT_HISTORY_PER_CHAT: usize = 100;
+/// History sync is enabled by default.
+pub const DEFAULT_HISTORY_ENABLED: bool = true;
+/// Default number of days of WhatsApp history to emit (`0` = all delivered history).
+pub const DEFAULT_HISTORY_DAYS: u32 = 0;
 /// Offline non-owner messages newer than 12 hours still expect an answer.
 pub const OFFLINE_HISTORY_THRESHOLD_MS: u64 = 12 * 60 * 60 * 1_000;
 /// Environment variable injected by Gateway pointing to `<config_dir>/plugins/whatsapp.toml`.
@@ -39,12 +39,12 @@ pub struct WhatsAppPluginConfig {
     pub auto_mark_read: bool,
     #[serde(default = "default_history_grace_secs")]
     pub history_grace_secs: u64,
-    /// Number of days of history to backfill on link/connect (0 switches history off).
+    /// When `false`, WhatsApp history sync and offline history are switched off.
+    #[serde(default = "default_history_enabled")]
+    pub history: bool,
+    /// Number of days of history to keep (`0` = take everything WhatsApp delivers).
     #[serde(default = "default_history_days")]
     pub history_days: u32,
-    /// Maximum number of historical messages emitted per chat (oldest first).
-    #[serde(default = "default_history_per_chat")]
-    pub history_per_chat: usize,
     #[serde(default = "default_approve_emojis")]
     pub approve_emojis: Vec<String>,
     #[serde(default = "default_deny_emojis")]
@@ -67,12 +67,12 @@ const fn default_history_grace_secs() -> u64 {
     DEFAULT_HISTORY_GRACE_SECS
 }
 
-const fn default_history_days() -> u32 {
-    DEFAULT_HISTORY_DAYS
+const fn default_history_enabled() -> bool {
+    DEFAULT_HISTORY_ENABLED
 }
 
-const fn default_history_per_chat() -> usize {
-    DEFAULT_HISTORY_PER_CHAT
+const fn default_history_days() -> u32 {
+    DEFAULT_HISTORY_DAYS
 }
 
 fn default_approve_emojis() -> Vec<String> {
@@ -92,8 +92,8 @@ impl Default for WhatsAppPluginConfig {
             auto_typing_on_speak: default_auto_typing_on_speak(),
             auto_mark_read: default_auto_mark_read(),
             history_grace_secs: default_history_grace_secs(),
+            history: default_history_enabled(),
             history_days: default_history_days(),
-            history_per_chat: default_history_per_chat(),
             approve_emojis: default_approve_emojis(),
             deny_emojis: default_deny_emojis(),
         }
@@ -176,10 +176,10 @@ impl WhatsAppPluginConfig {
             "auto_mark_read = true\n\n",
             "# Clock-skew grace window (seconds) before boot timestamp for classifying history.\n",
             "history_grace_secs = 15\n\n",
-            "# Days of WhatsApp history to emit after linking (0 switches history off).\n",
-            "history_days = 30\n\n",
-            "# Maximum number of historical messages emitted per chat (oldest first).\n",
-            "history_per_chat = 100\n\n",
+            "# Take in old messages delivered by WhatsApp (false switches history off).\n",
+            "history = true\n\n",
+            "# Days of WhatsApp history to keep (0 = all delivered history, no limit).\n",
+            "history_days = 0\n\n",
             "# Emoji reactions on an approval.prompt message that resolve the action as approved.\n",
             "approve_emojis = [\"👍\", \"✅\"]\n\n",
             "# Emoji reactions on an approval.prompt message that resolve the action as denied.\n",

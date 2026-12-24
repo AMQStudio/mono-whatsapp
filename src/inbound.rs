@@ -23,12 +23,12 @@ use whatsapp_rust::wacore::types::message::{MessageInfo, MessageSource};
 use whatsapp_rust::wacore_binary::JidExt as _;
 use whatsapp_rust::waproto::whatsapp as wa;
 
-use crate::config::{DEFAULT_HISTORY_DAYS, DEFAULT_HISTORY_PER_CHAT, OFFLINE_HISTORY_THRESHOLD_MS};
+use crate::config::{DEFAULT_HISTORY_DAYS, DEFAULT_HISTORY_ENABLED, OFFLINE_HISTORY_THRESHOLD_MS};
 use crate::seen::EmittedLog;
 use crate::transport::{ChannelMessage, WhatsAppTransport};
 use crate::types::{
     INLINE_ATTACHMENT_CAP_BYTES, PRE_BOOT_GRACE_MS, bare_jid_string, chat_kind_for_jid,
-    jid_to_actor, jid_to_place, parse_user_jid,
+    is_status_broadcast, jid_to_actor, jid_to_place, parse_user_jid,
 };
 
 /// Stages large outbound-to-Gateway media payloads (`> 256 KiB`) via `blob/put`.
@@ -228,16 +228,36 @@ pub enum InboundAction {
     ApprovalResolve(Box<ApprovalResolveParams>),
 }
 
+/// Oldest message seen for a chat inside a history sync batch (anchor for PDO on-demand fetch).
+#[derive(Debug, Clone)]
+pub struct OldestChatMessage {
+    pub chat_jid: Jid,
+    pub msg_id: String,
+    pub from_me: bool,
+    pub timestamp_ms: i64,
+}
+
+/// Result of translating one [`LazyHistorySync`] chunk.
+#[derive(Debug, Default)]
+pub struct HistorySyncBatch {
+    /// `(chat_key, msg_id, percept)` items ordered oldest-first per chat.
+    pub percepts: Vec<(String, String, PerceptEmitParams)>,
+    /// Oldest message per conversation seen in this chunk.
+    pub oldest_per_chat: Vec<OldestChatMessage>,
+}
+
 /// Translates live, offline, history-sync, and channel WhatsApp messages into Waist-2
 /// `percept/emit` or `approval/resolve` payloads.
 #[derive(Debug)]
 pub struct InboundTranslator {
     boot_timestamp_ms: u64,
     grace_ms: u64,
+    history_enabled: bool,
     history_days: u32,
-    history_per_chat: usize,
     read_only: bool,
     group_titles: HashMap<String, Option<String>>,
+    /// `chat_jid -> (is_announcement, own_is_admin)`.
+    group_announcements: HashMap<String, (bool, bool)>,
     channel_titles: HashMap<String, Option<String>>,
     pushnames: HashMap<String, String>,
     pub group_audience: GroupAudienceCache,
@@ -253,10 +273,11 @@ impl InboundTranslator {
         Self {
             boot_timestamp_ms,
             grace_ms: PRE_BOOT_GRACE_MS,
+            history_enabled: DEFAULT_HISTORY_ENABLED,
             history_days: DEFAULT_HISTORY_DAYS,
-            history_per_chat: DEFAULT_HISTORY_PER_CHAT,
             read_only: false,
             group_titles: HashMap::new(),
+            group_announcements: HashMap::new(),
             channel_titles: HashMap::new(),
             pushnames: HashMap::new(),
             group_audience: GroupAudienceCache::default(),
@@ -304,11 +325,11 @@ impl InboundTranslator {
         self
     }
 
-    /// Configures history retention limits (`0` days switches history off).
+    /// Configures history retention (`enabled = false` switches history off; `days = 0` keeps all).
     #[must_use]
-    pub const fn with_history_limits(mut self, days: u32, per_chat: usize) -> Self {
+    pub const fn with_history(mut self, enabled: bool, days: u32) -> Self {
+        self.history_enabled = enabled;
         self.history_days = days;
-        self.history_per_chat = per_chat;
         self
     }
 
@@ -325,6 +346,12 @@ impl InboundTranslator {
         if !title.is_empty() {
             self.group_titles.insert(bare_jid_string(jid), Some(title));
         }
+    }
+
+    /// Records whether a group is an announcement group and whether the own number is an admin.
+    pub fn set_group_announcement(&mut self, jid: &Jid, is_announcement: bool, own_is_admin: bool) {
+        self.group_announcements
+            .insert(bare_jid_string(jid), (is_announcement, own_is_admin));
     }
 
     /// Seeds a known channel (newsletter) title.
@@ -360,11 +387,14 @@ impl InboundTranslator {
         msg_timestamp_ms < cutoff
     }
 
-    /// Returns the oldest timestamp (ms) still kept by `history_days` (`None` when disabled).
+    /// Returns the oldest timestamp (ms) kept by history settings (`Some(0)` = all, `None` = off).
     #[must_use]
     pub fn history_cutoff_ms(&self) -> Option<u64> {
-        if self.history_days == 0 {
+        if !self.history_enabled {
             return None;
+        }
+        if self.history_days == 0 {
+            return Some(0);
         }
         let window_ms = u64::from(self.history_days).saturating_mul(86_400_000);
         Some(self.boot_timestamp_ms.saturating_sub(window_ms))
@@ -445,8 +475,7 @@ impl InboundTranslator {
     }
 
     /// Translates a [`LazyHistorySync`] chunk into history percepts ordered oldest-first per chat,
-    /// honoring `history_days`, `history_per_chat`, `emitted_log`, and `echo_registry`.
-    /// Never downloads media for history messages.
+    /// recording emitted IDs immediately in `emitted_log`. Never downloads media for history.
     pub fn translate_history_sync(
         &mut self,
         sync: &LazyHistorySync,
@@ -456,8 +485,40 @@ impl InboundTranslator {
         blob_stager: &mut dyn BlobStager,
         key_prefix: &str,
     ) -> Vec<PerceptEmitParams> {
+        let batch = self.translate_history_sync_batch(
+            sync,
+            transport,
+            echo_registry,
+            emitted_log,
+            blob_stager,
+            key_prefix,
+        );
+        batch
+            .percepts
+            .into_iter()
+            .map(|(chat_key, msg_id, percept)| {
+                emitted_log.record(&chat_key, &msg_id);
+                percept
+            })
+            .collect()
+    }
+
+    /// Translates a [`LazyHistorySync`] chunk without mutating `emitted_log`, so callers can
+    /// emit one percept at a time and record each ID only after the Gateway acknowledges it.
+    pub fn translate_history_sync_batch(
+        &mut self,
+        sync: &LazyHistorySync,
+        transport: &mut dyn WhatsAppTransport,
+        echo_registry: &EchoRegistry,
+        emitted_log: &EmittedLog,
+        blob_stager: &mut dyn BlobStager,
+        key_prefix: &str,
+    ) -> HistorySyncBatch {
+        if sync.sync_type() == wa::history_sync::HistorySyncType::InitialStatusV3 as i32 {
+            return HistorySyncBatch::default();
+        }
         let Some(oldest_allowed) = self.history_cutoff_ms() else {
-            return Vec::new();
+            return HistorySyncBatch::default();
         };
 
         struct PendingConv {
@@ -477,6 +538,9 @@ impl InboundTranslator {
                 continue;
             };
             let chat_jid = parsed_chat.to_non_ad();
+            if is_status_broadcast(&chat_jid) {
+                continue;
+            }
             let title = conv
                 .name
                 .as_deref()
@@ -514,7 +578,7 @@ impl InboundTranslator {
             if entries.is_empty() {
                 continue;
             }
-            // Oldest first; when capped, keep the latest `history_per_chat`.
+            // Oldest first; no count cap.
             entries.sort_by(|a, b| {
                 a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| {
                     let aid =
@@ -530,10 +594,6 @@ impl InboundTranslator {
                     aid.cmp(bid)
                 })
             });
-            if self.history_per_chat > 0 && entries.len() > self.history_per_chat {
-                let drop_count = entries.len() - self.history_per_chat;
-                entries.drain(0..drop_count);
-            }
             pending_convs.push(PendingConv {
                 chat_jid,
                 messages: entries,
@@ -553,11 +613,22 @@ impl InboundTranslator {
         }
 
         let empty_approvals = PendingApprovalPromptMap::new(0);
-        let mut out = Vec::new();
+        let mut out = HistorySyncBatch::default();
         let mut seq: u64 = 0;
 
         for pc in pending_convs {
             let chat_key = bare_jid_string(&pc.chat_jid);
+            if let Some((oldest_ts, _, oldest_wmi)) = pc.messages.first()
+                && let Some(key) = oldest_wmi.key.as_option()
+                && let Some(id) = key.id.as_deref().filter(|s| !s.is_empty())
+            {
+                out.oldest_per_chat.push(OldestChatMessage {
+                    chat_jid: pc.chat_jid.clone(),
+                    msg_id: id.to_owned(),
+                    from_me: key.from_me.unwrap_or(false),
+                    timestamp_ms: i64::try_from(*oldest_ts).unwrap_or(i64::MAX),
+                });
+            }
             let is_group = pc.chat_jid.is_group();
             let is_channel = pc.chat_jid.is_newsletter();
             for (ts_ms, _, wmi) in pc.messages {
@@ -628,8 +699,8 @@ impl InboundTranslator {
                         blob_stager,
                         idemp,
                     ) {
-                        emitted_log.record(&chat_key, msg_id);
-                        out.push(*percept);
+                        out.percepts
+                            .push((chat_key.clone(), msg_id.to_owned(), *percept));
                     }
                 }
 
@@ -706,8 +777,7 @@ impl InboundTranslator {
                         blob_stager,
                         idemp,
                     ) {
-                        emitted_log.record(&chat_key, &r_id);
-                        out.push(*percept);
+                        out.percepts.push((chat_key.clone(), r_id, *percept));
                     }
                 }
             }
@@ -716,7 +786,7 @@ impl InboundTranslator {
     }
 
     /// Translates channel (newsletter) messages into read-only `wa:channel:<jid>` percepts,
-    /// ordered oldest-first, honoring `history_days`, `history_per_chat`, and `emitted_log`.
+    /// ordered oldest-first, honoring `history`, `history_days`, and `emitted_log`.
     pub fn translate_channel_messages(
         &mut self,
         mut messages: Vec<ChannelMessage>,
@@ -726,15 +796,38 @@ impl InboundTranslator {
         blob_stager: &mut dyn BlobStager,
         key_prefix: &str,
     ) -> Vec<PerceptEmitParams> {
+        let items = self.translate_channel_messages_batch(
+            &mut messages,
+            transport,
+            echo_registry,
+            emitted_log,
+            blob_stager,
+            key_prefix,
+        );
+        items
+            .into_iter()
+            .map(|(chat_key, msg_id, percept)| {
+                emitted_log.record(&chat_key, &msg_id);
+                percept
+            })
+            .collect()
+    }
+
+    /// Translates channel messages without mutating `emitted_log`, returning `(chat_key, msg_id, percept)`.
+    pub fn translate_channel_messages_batch(
+        &mut self,
+        messages: &mut [ChannelMessage],
+        transport: &mut dyn WhatsAppTransport,
+        echo_registry: &EchoRegistry,
+        emitted_log: &EmittedLog,
+        blob_stager: &mut dyn BlobStager,
+        key_prefix: &str,
+    ) -> Vec<(String, String, PerceptEmitParams)> {
         let oldest_allowed = self.history_cutoff_ms();
         messages.sort_by_key(|m| (m.timestamp_ms, m.server_id));
-        if self.history_per_chat > 0 && messages.len() > self.history_per_chat {
-            let drop_count = messages.len() - self.history_per_chat;
-            messages.drain(0..drop_count);
-        }
         let empty_approvals = PendingApprovalPromptMap::new(0);
         let mut out = Vec::new();
-        for (idx, cm) in messages.into_iter().enumerate() {
+        for (idx, cm) in messages.iter().enumerate() {
             let chat_key = bare_jid_string(&cm.channel_jid);
             if emitted_log.contains(&chat_key, &cm.message_id) {
                 continue;
@@ -767,7 +860,7 @@ impl InboundTranslator {
                 info.timestamp = at;
             }
             let inbound = InboundMessage::builder()
-                .message(Arc::new(cm.message))
+                .message(Arc::new(cm.message.clone()))
                 .info(Arc::new(info))
                 .build();
             let idemp = format!("{key_prefix}-{}", idx + 1);
@@ -781,8 +874,7 @@ impl InboundTranslator {
                 blob_stager,
                 idemp,
             ) {
-                emitted_log.record(&chat_key, &cm.message_id);
-                out.push(*percept);
+                out.push((chat_key, cm.message_id.clone(), *percept));
             }
         }
         out
@@ -801,6 +893,9 @@ impl InboundTranslator {
         idempotency_key: impl Into<String>,
     ) -> Option<InboundAction> {
         if echo_registry.is_self_echo(&inbound.info.id) {
+            return None;
+        }
+        if is_status_broadcast(&inbound.info.source.chat) {
             return None;
         }
 
@@ -960,12 +1055,16 @@ impl InboundTranslator {
             payload_json["sender_name"] = json!(name);
         }
         if is_group {
+            let bare_group = bare_jid_string(chat_jid);
             let title = self
                 .group_titles
-                .entry(bare_jid_string(chat_jid))
+                .entry(bare_group.clone())
                 .or_insert_with(|| transport.group_title(chat_jid));
             if let Some(title) = title {
                 payload_json["chat_title"] = json!(title);
+            }
+            if let Some((true, _)) = self.group_announcements.get(&bare_group) {
+                payload_json["announcement"] = json!(true);
             }
         } else if is_channel {
             let title = self
@@ -1002,13 +1101,19 @@ impl InboundTranslator {
             let own_actor = jid_to_actor(&own);
             named.iter().any(|n| n == &own_actor)
         });
-        let addressees = if self.read_only || is_history || is_from_me || is_channel {
-            Vec::new()
-        } else if !is_group || reply_to_own || mentions_own {
-            vec![ActorId::new("soul")]
-        } else {
-            Vec::new()
-        };
+        let read_only_announcement = is_group
+            && self
+                .group_announcements
+                .get(&bare_jid_string(chat_jid))
+                .is_some_and(|&(is_ann, own_admin)| is_ann && !own_admin);
+        let addressees =
+            if self.read_only || is_history || is_from_me || is_channel || read_only_announcement {
+                Vec::new()
+            } else if !is_group || reply_to_own || mentions_own {
+                vec![ActorId::new("soul")]
+            } else {
+                Vec::new()
+            };
 
         Some(InboundAction::PerceptEmit(Box::new(PerceptEmitParams {
             headers: Waist2Headers::new(idempotency_key),

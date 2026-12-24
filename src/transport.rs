@@ -43,6 +43,10 @@ pub struct GroupSummary {
     pub jid: Jid,
     pub title: String,
     pub participants: Vec<Jid>,
+    /// `true` when only admins can send messages (including community announcement subgroups).
+    pub is_announcement: bool,
+    /// `true` when the linked own account is an admin or super-admin of this group.
+    pub own_is_admin: bool,
 }
 
 /// Summary of a followed WhatsApp channel (newsletter).
@@ -165,6 +169,18 @@ pub trait WhatsAppTransport {
     /// Subscribes to live updates for a followed channel (read-only).
     fn subscribe_channel_live(&mut self, _channel: &Jid) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Requests older messages for `chat` on demand from the primary phone (PDO).
+    fn fetch_message_history(
+        &mut self,
+        _chat: &Jid,
+        _oldest_msg_id: &str,
+        _oldest_msg_from_me: bool,
+        _oldest_msg_timestamp_ms: i64,
+        _count: i32,
+    ) -> Result<String, String> {
+        Err("on-demand history fetch not supported on this transport".to_owned())
     }
 
     /// Looks up the phone-number JID (`<digits>@s.whatsapp.net`) the client knows for a
@@ -320,6 +336,23 @@ impl<T: WhatsAppTransport> WhatsAppTransport for Guarded<T> {
 
     fn subscribe_channel_live(&mut self, channel: &Jid) -> Result<(), String> {
         self.inner.subscribe_channel_live(channel)
+    }
+
+    fn fetch_message_history(
+        &mut self,
+        chat: &Jid,
+        oldest_msg_id: &str,
+        oldest_msg_from_me: bool,
+        oldest_msg_timestamp_ms: i64,
+        count: i32,
+    ) -> Result<String, String> {
+        self.inner.fetch_message_history(
+            chat,
+            oldest_msg_id,
+            oldest_msg_from_me,
+            oldest_msg_timestamp_ms,
+            count,
+        )
     }
 
     fn phone_for_lid(&mut self, lid: &Jid) -> Option<Jid> {
@@ -591,20 +624,38 @@ impl WhatsAppTransport for LiveWhatsAppTransport {
     }
 
     fn get_participating_groups(&mut self) -> Result<Vec<GroupSummary>, String> {
+        let own_pn = self.client.pn().map(|j| bare_jid_string(&j.to_non_ad()));
+        let own_lid = self.client.lid().map(|j| bare_jid_string(&j.to_non_ad()));
         let groups = self
             .rt
             .block_on(self.client.groups().get_participating())
             .map_err(|e| format!("get_participating failed: {e}"))?;
         Ok(groups
             .into_values()
-            .map(|m| GroupSummary {
-                jid: m.id.to_non_ad(),
-                title: m.subject,
-                participants: m
-                    .participants
-                    .into_iter()
-                    .map(|p| p.phone_number.unwrap_or(p.jid).to_non_ad())
-                    .collect(),
+            .map(|m| {
+                let is_announcement = m.is_announcement || m.is_default_sub_group;
+                let own_is_admin = m.participants.iter().any(|p| {
+                    if !p.is_admin() {
+                        return false;
+                    }
+                    let candidates = [Some(&p.jid), p.phone_number.as_ref(), p.lid.as_ref()];
+                    candidates.into_iter().flatten().any(|j| {
+                        let bare = bare_jid_string(&j.to_non_ad());
+                        own_pn.as_deref() == Some(bare.as_str())
+                            || own_lid.as_deref() == Some(bare.as_str())
+                    })
+                });
+                GroupSummary {
+                    jid: m.id.to_non_ad(),
+                    title: m.subject,
+                    participants: m
+                        .participants
+                        .into_iter()
+                        .map(|p| p.phone_number.unwrap_or(p.jid).to_non_ad())
+                        .collect(),
+                    is_announcement,
+                    own_is_admin,
+                }
             })
             .collect())
     }
@@ -628,33 +679,47 @@ impl WhatsAppTransport for LiveWhatsAppTransport {
         channel: &Jid,
         count: u32,
     ) -> Result<Vec<ChannelMessage>, String> {
-        let msgs = self
-            .rt
-            .block_on(
-                self.client
-                    .newsletter()
-                    .get_messages(channel.clone(), count, None),
-            )
-            .map_err(|e| format!("newsletter get_messages failed: {e}"))?;
-        Ok(msgs
-            .into_iter()
-            .filter_map(|m| {
-                let message = m.message?;
+        let mut all = Vec::new();
+        let mut before: Option<u64> = None;
+        let max_pages = if count == 0 { 10 } else { 1 };
+        let page_size = if count == 0 { 100 } else { count };
+        for _ in 0..max_pages {
+            let msgs = self
+                .rt
+                .block_on(
+                    self.client
+                        .newsletter()
+                        .get_messages(channel.clone(), page_size, before),
+                )
+                .map_err(|e| format!("newsletter get_messages failed: {e}"))?;
+            if msgs.is_empty() {
+                break;
+            }
+            let min_server_id = msgs.iter().map(|m| m.server_id).min();
+            for m in msgs {
+                let Some(message) = m.message else {
+                    continue;
+                };
                 let id = if m.message_id.is_empty() {
                     m.server_id.to_string()
                 } else {
                     m.message_id
                 };
-                Some(ChannelMessage {
+                all.push(ChannelMessage {
                     channel_jid: channel.to_non_ad(),
                     message_id: id,
                     server_id: m.server_id,
                     timestamp_ms: m.timestamp.saturating_mul(1_000),
                     is_sender: m.is_sender,
                     message,
-                })
-            })
-            .collect())
+                });
+            }
+            if count != 0 || min_server_id == before {
+                break;
+            }
+            before = min_server_id;
+        }
+        Ok(all)
     }
 
     fn subscribe_channel_live(&mut self, channel: &Jid) -> Result<(), String> {
@@ -666,6 +731,25 @@ impl WhatsAppTransport for LiveWhatsAppTransport {
             )
             .map(drop)
             .map_err(|e| format!("newsletter subscribe_live_updates failed: {e}"))
+    }
+
+    fn fetch_message_history(
+        &mut self,
+        chat: &Jid,
+        oldest_msg_id: &str,
+        oldest_msg_from_me: bool,
+        oldest_msg_timestamp_ms: i64,
+        count: i32,
+    ) -> Result<String, String> {
+        self.rt
+            .block_on(self.client.fetch_message_history(
+                chat,
+                oldest_msg_id,
+                oldest_msg_from_me,
+                oldest_msg_timestamp_ms,
+                count,
+            ))
+            .map_err(|e| format!("fetch_message_history failed: {e}"))
     }
 
     fn phone_for_lid(&mut self, lid: &Jid) -> Option<Jid> {
@@ -986,6 +1070,8 @@ impl WhatsAppTransport for OfflineWhatsAppTransport {
                     jid,
                     title: title.clone(),
                     participants,
+                    is_announcement: false,
+                    own_is_admin: true,
                 })
             })
             .collect())

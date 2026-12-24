@@ -82,6 +82,21 @@
       "secret": false
     },
     {
+      "key": "history",
+      "type": "boolean",
+      "label": {
+        "en": "Import History",
+        "id": "Impor Riwayat"
+      },
+      "description": {
+        "en": "Take in old messages delivered by WhatsApp (false switches history off).",
+        "id": "Ambil pesan lama yang dikirim WhatsApp (false mematikan riwayat)."
+      },
+      "default": true,
+      "required": false,
+      "secret": false
+    },
+    {
       "key": "history_days",
       "type": "number",
       "label": {
@@ -89,25 +104,10 @@
         "id": "Hari Riwayat"
       },
       "description": {
-        "en": "Number of days of WhatsApp history to emit after linking (0 switches history off).",
-        "id": "Jumlah hari riwayat WhatsApp yang dikirim setelah ditautkan (0 mematikan riwayat)."
+        "en": "Maximum age of history in days (0 = keep everything WhatsApp delivers, no limit).",
+        "id": "Batas usia riwayat dalam hari (0 = simpan semua yang dikirim WhatsApp tanpa batas)."
       },
-      "default": 30,
-      "required": false,
-      "secret": false
-    },
-    {
-      "key": "history_per_chat",
-      "type": "number",
-      "label": {
-        "en": "History Per Chat",
-        "id": "Riwayat per Chat"
-      },
-      "description": {
-        "en": "Maximum number of historical messages emitted per chat, oldest first.",
-        "id": "Jumlah maksimum pesan lama yang dikirim per chat, dimulai dari yang terlama."
-      },
-      "default": 100,
+      "default": 0,
       "required": false,
       "secret": false
     },
