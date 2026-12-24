@@ -100,10 +100,10 @@
   "locales": {
     "en": {
       "display_name": "WhatsApp",
-      "summary": "Talk with your agent from WhatsApp on the phone you already carry.",
-      "description": "Connects a paired WhatsApp session so people can chat with the agent in direct messages and groups, exchanging text, media, stickers, reactions and poll votes.",
+      "summary": "Talk with your assistant from WhatsApp on the phone you already carry.",
+      "description": "Connects a paired WhatsApp session so people can chat with the assistant in direct messages and groups, exchanging text, media, stickers, reactions and poll votes.",
       "setup_guidance": "Pair once with QR code or phone number using the body-whatsapp pair command; the session stays on this device afterwards.",
-      "permissions": "Only paired chats can reach the agent. Unknown senders are pseudonymized until linked to a known person, and the agent never speaks in the system channel.",
+      "permissions": "Only paired chats can reach the assistant. Unknown senders are pseudonymized until linked to a known person, and the assistant never speaks in the system channel.",
       "labels": {
         "chat.speak": "Send Messages",
         "chat.react": "React to Messages",
@@ -118,10 +118,10 @@
     },
     "id": {
       "display_name": "WhatsApp",
-      "summary": "Ngobrol dengan agen Anda dari WhatsApp di ponsel yang sudah Anda bawa.",
-      "description": "Menghubungkan sesi WhatsApp yang sudah dipasangkan sehingga orang dapat mengobrol dengan agen di pesan pribadi dan grup, bertukar teks, media, stiker, reaksi, dan suara polling.",
+      "summary": "Ngobrol dengan asisten kamu dari WhatsApp di ponsel yang sudah kamu bawa.",
+      "description": "Menghubungkan sesi WhatsApp yang sudah dipasangkan sehingga orang dapat mengobrol dengan asisten di pesan pribadi dan grup, bertukar teks, media, stiker, reaksi, dan suara polling.",
       "setup_guidance": "Pasangkan sekali dengan kode QR atau nomor telepon menggunakan perintah body-whatsapp pair; sesi tetap tersimpan di perangkat ini setelahnya.",
-      "permissions": "Hanya chat yang dipasangkan yang dapat menjangkau agen. Pengirim yang tidak dikenal disamarkan sampai terhubung dengan orang yang dikenal, dan agen tidak pernah berbicara di kanal sistem.",
+      "permissions": "Hanya chat yang dipasangkan yang dapat menjangkau asisten. Pengirim yang tidak dikenal disamarkan sampai terhubung dengan orang yang dikenal, dan asisten tidak pernah berbicara di kanal sistem.",
       "labels": {
         "chat.speak": "Kirim Pesan",
         "chat.react": "Bereaksi pada Pesan",
