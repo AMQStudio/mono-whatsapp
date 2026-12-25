@@ -1194,7 +1194,7 @@ impl InboundTranslator {
         let mut audience: BTreeSet<ActorId> = members.filter(|m| Some(m) != own.as_ref()).collect();
         audience.insert(ActorId::new("soul"));
         let mut payload = json!({
-            "message_id": KNOWN,
+            "type": "chat",
             "chat_kind": "group",
             "chat_title": group.title,
             "text": "",
