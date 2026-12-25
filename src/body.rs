@@ -1,15 +1,15 @@
 //! Waist-2 [`BodyHandler`] implementation (`WhatsAppBody`) translating all 10 native
 //! WhatsApp capabilities into `WhatsAppTransport` operations.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use monoharness_body_kit::{
-    BargeInToken, BubbleSender, EchoRegistry, HonestCueThresholds, make_refused_receipt,
-    make_terminal_receipt, deliver_split_bubbles,
+    BargeInToken, BubbleSender, EchoRegistry, HonestCueThresholds, deliver_split_bubbles,
+    make_refused_receipt, make_terminal_receipt,
 };
 use monoharness_body_sdk::{
     ActionCancelParams, ActionCancelResult, ActionExecuteParams, ActionExecuteResult, ActionId,
@@ -26,15 +26,16 @@ use crate::config::WhatsAppPluginConfig;
 use crate::inbound::{
     CachedPoll, PendingApprovalBinding, PendingApprovalPromptMap, PollSecretCache,
 };
-use crate::transport::{OfflineWhatsAppTransport, PreparedMedia, PreparedSticker, WhatsAppTransport};
+use crate::transport::{
+    Guarded, OfflineWhatsAppTransport, PreparedMedia, PreparedSticker, WhatsAppTransport,
+};
 use crate::types::{
-    ApprovalPromptRequest, CAP_APPROVAL_PROMPT, CAP_CHAT_DELETE, CAP_CHAT_EDIT,
-    CAP_CHAT_MARK_READ, CAP_CHAT_REACT, CAP_CHAT_SEND_MEDIA, CAP_CHAT_SEND_POLL,
-    CAP_CHAT_SEND_STICKER, CAP_CHAT_SPEAK, CAP_CHAT_TYPING, DEFAULT_BUBBLE_CAP,
-    DEFAULT_SYSTEM_PLACE, DeleteRequest, EditRequest, MarkReadRequest, MediaAttachmentInput,
-    ReactRequest, SendMediaRequest, SendPollRequest, SendStickerRequest, SpeakRequest,
-    TypingRequest, bare_jid_string, build_whatsapp_capabilities, is_owned_whatsapp_place,
-    normalize_declared_places, parse_user_jid, place_to_jid,
+    ApprovalPromptRequest, CAP_APPROVAL_PROMPT, CAP_CHAT_DELETE, CAP_CHAT_EDIT, CAP_CHAT_MARK_READ,
+    CAP_CHAT_REACT, CAP_CHAT_SEND_MEDIA, CAP_CHAT_SEND_POLL, CAP_CHAT_SEND_STICKER, CAP_CHAT_SPEAK,
+    CAP_CHAT_TYPING, DEFAULT_BUBBLE_CAP, DEFAULT_SYSTEM_PLACE, DeleteRequest, EditRequest,
+    MarkReadRequest, MediaAttachmentInput, ReactRequest, SendMediaRequest, SendPollRequest,
+    SendStickerRequest, SpeakRequest, TypingRequest, bare_jid_string, build_whatsapp_capabilities,
+    is_owned_whatsapp_place, normalize_declared_places, parse_user_jid, place_to_jid,
 };
 
 /// Resolves `blob_ref` handles into raw bytes for outbound `chat.send_media` / `chat.send_sticker`.
@@ -71,18 +72,34 @@ impl BlobLookup for MemoryBlobLookup {
 }
 
 /// Waist-2 `body-whatsapp` handler wrapping a [`WhatsAppTransport`].
+/// A message whose sender does not see blue ticks yet.
+#[derive(Debug, Clone)]
+pub struct UnreadMessage {
+    pub chat: Jid,
+    /// Only for groups.
+    pub sender: Option<Jid>,
+    pub id: String,
+}
+
+/// How many unread messages one place remembers.
+const UNREAD_PER_PLACE: usize = 100;
+
 pub struct WhatsAppBody<T: WhatsAppTransport = OfflineWhatsAppTransport> {
     body_id: BodyId,
     declared_places: BTreeSet<PlaceId>,
+    /// Announcement groups where the own account is not an admin (read-only).
+    read_only_groups: HashSet<PlaceId>,
     bubble_cap: usize,
     thresholds: HonestCueThresholds,
     config: WhatsAppPluginConfig,
-    transport: T,
+    transport: Guarded<T>,
     echo_registry: EchoRegistry,
     poll_secrets: PollSecretCache,
     pending_approvals: PendingApprovalPromptMap,
     barge_in: BargeInToken,
     held_actions: HashSet<ActionId>,
+    /// Messages that are not marked as read yet, by the place they came to.
+    unread: BTreeMap<PlaceId, Vec<UnreadMessage>>,
     blob_lookup: Box<dyn BlobLookup + Send>,
     clock_now_ms: u64,
     live_mode: bool,
@@ -105,15 +122,17 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
             declared_places: normalize_declared_places(std::iter::empty())
                 .into_iter()
                 .collect(),
+            read_only_groups: HashSet::new(),
             bubble_cap: DEFAULT_BUBBLE_CAP,
             thresholds: HonestCueThresholds::default(),
             config: WhatsAppPluginConfig::default(),
-            transport,
+            transport: Guarded::new(transport),
             echo_registry: EchoRegistry::default(),
             poll_secrets: PollSecretCache::default(),
             pending_approvals: PendingApprovalPromptMap::default(),
             barge_in: BargeInToken::new(),
             held_actions: HashSet::new(),
+            unread: BTreeMap::new(),
             blob_lookup: Box::new(MemoryBlobLookup::default()),
             clock_now_ms: 0,
             live_mode: false,
@@ -130,6 +149,7 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
     /// Configures plugin settings loaded from `whatsapp.toml`.
     #[must_use]
     pub fn with_config(mut self, config: WhatsAppPluginConfig) -> Self {
+        self.transport.set_read_only(config.read_only);
         self.config = config;
         self
     }
@@ -149,19 +169,30 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
 
     /// Registers an owned WhatsApp place so `body/discover` lists it deterministically.
     pub fn register_place(&mut self, place: PlaceId) {
-        if is_owned_whatsapp_place(&place) {
+        if is_owned_whatsapp_place(&place) && !self.read_only_groups.contains(&place) {
             self.declared_places.insert(place);
+        }
+    }
+
+    /// Marks whether sending is allowed in an announcement group.
+    /// When `can_send` is `false`, the place is removed from `body/discover` and sends are refused.
+    pub fn set_group_write_access(&mut self, place: &PlaceId, can_send: bool) {
+        if can_send {
+            self.read_only_groups.remove(place);
+        } else {
+            self.declared_places.remove(place);
+            self.read_only_groups.insert(place.clone());
         }
     }
 
     /// Borrows the underlying transport.
     #[must_use]
     pub fn transport(&self) -> &T {
-        &self.transport
+        self.transport.inner()
     }
 
     /// Mutably borrows the underlying transport.
-    pub fn transport_mut(&mut self) -> &mut T {
+    pub const fn transport_mut(&mut self) -> &mut Guarded<T> {
         &mut self.transport
     }
 
@@ -188,12 +219,39 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
         &mut self.pending_approvals
     }
 
+    /// Remembers a message until an assistant answers in its place. One that nobody answers stays
+    /// unread on the phone, so the owner does not miss it.
+    pub fn note_unread(&mut self, place: PlaceId, message: UnreadMessage) {
+        let waiting = self.unread.entry(place).or_default();
+        if waiting.len() == UNREAD_PER_PLACE {
+            waiting.remove(0);
+        }
+        waiting.push(message);
+    }
+
+    fn mark_place_read(&mut self, place: Option<&PlaceId>) {
+        let waiting = place.and_then(|place| self.unread.remove(place));
+        for message in waiting.unwrap_or_default() {
+            if let Err(err) = self.transport.mark_read(
+                &message.chat,
+                message.sender.as_ref(),
+                std::slice::from_ref(&message.id),
+            ) {
+                eprintln!("WhatsApp read receipt failed: {err}");
+            }
+        }
+    }
+
     /// Splits mutable transport access from read-only echo & pending-approval state for
     /// inbound event translation without cloning maps.
     pub fn inbound_context_mut(
         &mut self,
-    ) -> (&mut T, &EchoRegistry, &PendingApprovalPromptMap) {
-        (&mut self.transport, &self.echo_registry, &self.pending_approvals)
+    ) -> (&mut Guarded<T>, &EchoRegistry, &PendingApprovalPromptMap) {
+        (
+            &mut self.transport,
+            &self.echo_registry,
+            &self.pending_approvals,
+        )
     }
 
     /// Sets the local clock timestamp used in emitted receipts.
@@ -218,9 +276,15 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
         let req = match SpeakRequest::parse_payload(params.payload.as_bytes()) {
             Ok(req) => req,
             Err(err) => {
-                return Ok(refused_result(params, "ERR_INVALID_PAYLOAD", err, self.clock_now_ms));
+                return Ok(refused_result(
+                    params,
+                    "ERR_INVALID_PAYLOAD",
+                    err,
+                    self.clock_now_ms,
+                ));
             }
         };
+        self.mark_place_read(params.places.first());
         let context = build_outbound_context(
             req.reply_to_message_id.as_deref(),
             req.reply_to_participant.as_deref(),
@@ -228,7 +292,9 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
         );
 
         if self.config.auto_typing_on_speak {
-            let _ = self.transport.send_chatstate(chat, ChatStateType::Composing);
+            let _ = self
+                .transport
+                .send_chatstate(chat, ChatStateType::Composing);
         }
 
         let mut sink = WhatsAppBubbleSink {
@@ -239,7 +305,7 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
         let mut outcome = deliver_split_bubbles(
             params.action_id.clone(),
             params.capability_id.clone(),
-            &req.text,
+            &whatsapp_text(&req.text),
             self.bubble_cap,
             &mut sink,
             &self.barge_in,
@@ -300,11 +366,17 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
             Some(p) if !p.trim().is_empty() => match parse_user_jid(p) {
                 Ok(j) => Some(j.to_string()),
                 Err(err) => {
-                    return Ok(refused_result(params, "ERR_INVALID_PAYLOAD", err, self.clock_now_ms));
+                    return Ok(refused_result(
+                        params,
+                        "ERR_INVALID_PAYLOAD",
+                        err,
+                        self.clock_now_ms,
+                    ));
                 }
             },
             _ => None,
         };
+        self.mark_place_read(params.places.first());
         let target_key = wa::MessageKey {
             remote_jid: Some(chat.to_string()),
             from_me: req.from_me,
@@ -328,7 +400,13 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
                     ts,
                 ))
             }
-            Err(err) => Ok(failed_result(params, "reaction_send_failed", err, 0, self.clock_now_ms)),
+            Err(err) => Ok(failed_result(
+                params,
+                "reaction_send_failed",
+                err,
+                0,
+                self.clock_now_ms,
+            )),
         }
     }
 
@@ -351,9 +429,15 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
         let state = match req.chat_state_type() {
             Ok(s) => s,
             Err(err) => {
-                return Ok(refused_result(params, "ERR_INVALID_PAYLOAD", err, self.clock_now_ms));
+                return Ok(refused_result(
+                    params,
+                    "ERR_INVALID_PAYLOAD",
+                    err,
+                    self.clock_now_ms,
+                ));
             }
         };
+        self.mark_place_read(params.places.first());
         match self.transport.send_chatstate(chat, state) {
             Ok(()) => Ok(done_result(
                 params,
@@ -361,7 +445,13 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
                 json!({ "state": state.as_str() }).to_string(),
                 Time::from_millis(self.clock_now_ms),
             )),
-            Err(err) => Ok(failed_result(params, "chatstate_failed", err, 0, self.clock_now_ms)),
+            Err(err) => Ok(failed_result(
+                params,
+                "chatstate_failed",
+                err,
+                0,
+                self.clock_now_ms,
+            )),
         }
     }
 
@@ -373,7 +463,12 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
         let req = match SendMediaRequest::parse_payload(params.payload.as_bytes()) {
             Ok(req) => req,
             Err(err) => {
-                return Ok(refused_result(params, "ERR_INVALID_PAYLOAD", err, self.clock_now_ms));
+                return Ok(refused_result(
+                    params,
+                    "ERR_INVALID_PAYLOAD",
+                    err,
+                    self.clock_now_ms,
+                ));
             }
         };
 
@@ -387,15 +482,17 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
             ) {
                 Ok(b) => b,
                 Err(err) => {
-                    return Ok(refused_result(params, "ERR_INVALID_MEDIA", err, self.clock_now_ms));
+                    return Ok(refused_result(
+                        params,
+                        "ERR_INVALID_MEDIA",
+                        err,
+                        self.clock_now_ms,
+                    ));
                 }
             };
-            let ctx = build_outbound_context(
-                item.reply_to_message_id.as_deref(),
-                None,
-                &item.mentions,
-            )
-            .map(Box::new);
+            let ctx =
+                build_outbound_context(item.reply_to_message_id.as_deref(), None, &item.mentions)
+                    .map(Box::new);
             prepared.push(PreparedMedia {
                 kind: item.kind,
                 bytes,
@@ -413,8 +510,12 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
             Ok(pids) => {
                 let ts = Time::from_millis(self.clock_now_ms);
                 for (idx, pid) in pids.iter().enumerate() {
-                    self.echo_registry
-                        .register_echo(pid.clone(), params.action_id.clone(), idx, ts);
+                    self.echo_registry.register_echo(
+                        pid.clone(),
+                        params.action_id.clone(),
+                        idx,
+                        ts,
+                    );
                 }
                 let units = pids.len() as u64;
                 Ok(done_result(
@@ -424,7 +525,13 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
                     ts,
                 ))
             }
-            Err(err) => Ok(failed_result(params, "media_send_failed", err, 0, self.clock_now_ms)),
+            Err(err) => Ok(failed_result(
+                params,
+                "media_send_failed",
+                err,
+                0,
+                self.clock_now_ms,
+            )),
         }
     }
 
@@ -452,7 +559,12 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
         ) {
             Ok(b) => b,
             Err(err) => {
-                return Ok(refused_result(params, "ERR_INVALID_MEDIA", err, self.clock_now_ms));
+                return Ok(refused_result(
+                    params,
+                    "ERR_INVALID_MEDIA",
+                    err,
+                    self.clock_now_ms,
+                ));
             }
         };
         let sticker = PreparedSticker {
@@ -474,7 +586,13 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
                     ts,
                 ))
             }
-            Err(err) => Ok(failed_result(params, "sticker_send_failed", err, 0, self.clock_now_ms)),
+            Err(err) => Ok(failed_result(
+                params,
+                "sticker_send_failed",
+                err,
+                0,
+                self.clock_now_ms,
+            )),
         }
     }
 
@@ -526,7 +644,13 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
                     ts,
                 ))
             }
-            Err(err) => Ok(failed_result(params, "poll_send_failed", err, 0, self.clock_now_ms)),
+            Err(err) => Ok(failed_result(
+                params,
+                "poll_send_failed",
+                err,
+                0,
+                self.clock_now_ms,
+            )),
         }
     }
 
@@ -538,14 +662,24 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
         let req = match MarkReadRequest::parse_payload(params.payload.as_bytes()) {
             Ok(req) => req,
             Err(err) => {
-                return Ok(refused_result(params, "ERR_INVALID_PAYLOAD", err, self.clock_now_ms));
+                return Ok(refused_result(
+                    params,
+                    "ERR_INVALID_PAYLOAD",
+                    err,
+                    self.clock_now_ms,
+                ));
             }
         };
         let sender = match req.sender.as_deref() {
             Some(s) if !s.trim().is_empty() => match parse_user_jid(s) {
                 Ok(j) => Some(j),
                 Err(err) => {
-                    return Ok(refused_result(params, "ERR_INVALID_PAYLOAD", err, self.clock_now_ms));
+                    return Ok(refused_result(
+                        params,
+                        "ERR_INVALID_PAYLOAD",
+                        err,
+                        self.clock_now_ms,
+                    ));
                 }
             },
             _ => None,
@@ -560,7 +694,13 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
                 json!({ "marked_ids": req.message_ids }).to_string(),
                 Time::from_millis(self.clock_now_ms),
             )),
-            Err(err) => Ok(failed_result(params, "mark_read_failed", err, 0, self.clock_now_ms)),
+            Err(err) => Ok(failed_result(
+                params,
+                "mark_read_failed",
+                err,
+                0,
+                self.clock_now_ms,
+            )),
         }
     }
 
@@ -588,7 +728,10 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
                 self.clock_now_ms,
             ));
         }
-        match self.transport.edit_message(chat, &req.message_id, &req.text) {
+        match self
+            .transport
+            .edit_message(chat, &req.message_id, &req.text)
+        {
             Ok(pid) => {
                 let ts = Time::from_millis(self.clock_now_ms);
                 self.echo_registry
@@ -600,7 +743,13 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
                     ts,
                 ))
             }
-            Err(err) => Ok(failed_result(params, "edit_failed", err, 0, self.clock_now_ms)),
+            Err(err) => Ok(failed_result(
+                params,
+                "edit_failed",
+                err,
+                0,
+                self.clock_now_ms,
+            )),
         }
     }
 
@@ -632,7 +781,12 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
             Some(s) if !s.trim().is_empty() => match parse_user_jid(s) {
                 Ok(j) => Some(j),
                 Err(err) => {
-                    return Ok(refused_result(params, "ERR_INVALID_PAYLOAD", err, self.clock_now_ms));
+                    return Ok(refused_result(
+                        params,
+                        "ERR_INVALID_PAYLOAD",
+                        err,
+                        self.clock_now_ms,
+                    ));
                 }
             },
             _ => None,
@@ -647,7 +801,13 @@ impl<T: WhatsAppTransport> WhatsAppBody<T> {
                 json!({ "revoked_message_id": req.message_id }).to_string(),
                 Time::from_millis(self.clock_now_ms),
             )),
-            Err(err) => Ok(failed_result(params, "delete_failed", err, 0, self.clock_now_ms)),
+            Err(err) => Ok(failed_result(
+                params,
+                "delete_failed",
+                err,
+                0,
+                self.clock_now_ms,
+            )),
         }
     }
 
@@ -753,6 +913,30 @@ fn render_approval_prompt_text(
     lines.join("\n")
 }
 
+/// Writes Markdown the way WhatsApp does: `**bold**` as `*bold*`, a heading as a bold line. Code
+/// blocks stay as they are.
+fn whatsapp_text(text: &str) -> String {
+    let mut in_code = false;
+    let lines: Vec<String> = text
+        .split('\n')
+        .map(|line| {
+            if line.trim_start().starts_with("```") {
+                in_code = !in_code;
+                return line.to_owned();
+            }
+            if in_code {
+                return line.to_owned();
+            }
+            let title = line.trim_start_matches('#');
+            if title.len() < line.len() && title.starts_with(' ') {
+                return format!("*{}*", title.trim().replace("**", ""));
+            }
+            line.replace("**", "*").replace("~~", "~")
+        })
+        .collect();
+    lines.join("\n")
+}
+
 struct WhatsAppBubbleSink<'a, T: WhatsAppTransport> {
     transport: &'a mut T,
     chat: &'a Jid,
@@ -773,7 +957,12 @@ impl<T: WhatsAppTransport> BubbleSender for WhatsAppBubbleSink<'_, T> {
 impl<T: WhatsAppTransport> BodyHandler for WhatsAppBody<T> {
     fn discover(&mut self, params: BodyDiscoverParams) -> Result<BodyDiscoverResult, Waist2Error> {
         let places = self.known_places();
-        let capabilities = build_whatsapp_capabilities(&places);
+        // A number that is read only offers nothing to do, so no assistant tries.
+        let capabilities = if self.config.read_only {
+            Vec::new()
+        } else {
+            build_whatsapp_capabilities(&places)
+        };
         Ok(BodyDiscoverResult {
             body_id: params.body_id.unwrap_or_else(|| self.body_id.clone()),
             protocol_version: CURRENT_PROTOCOL_VERSION,
@@ -796,7 +985,8 @@ impl<T: WhatsAppTransport> BodyHandler for WhatsAppBody<T> {
             return Err(Waist2Error::unknown_capability(&params.capability_id));
         }
 
-        let place_ok = !params.places.is_empty() && params.places.iter().all(is_owned_whatsapp_place);
+        let place_ok =
+            !params.places.is_empty() && params.places.iter().all(is_owned_whatsapp_place);
         if !place_ok {
             return Ok(refused_result(
                 &params,
@@ -831,6 +1021,14 @@ impl<T: WhatsAppTransport> BodyHandler for WhatsAppBody<T> {
                 == Some(&MetaValue::Bool(true));
 
         let target_place = &params.places[0];
+        if self.read_only_groups.contains(target_place) {
+            return Ok(refused_result(
+                &params,
+                "ERR_READ_ONLY_GROUP",
+                "only admins can send messages in this announcement group",
+                self.clock_now_ms,
+            ));
+        }
         if target_place.as_str() == DEFAULT_SYSTEM_PLACE {
             if is_delivery_probe {
                 return Ok(done_result(
@@ -893,9 +1091,7 @@ impl<T: WhatsAppTransport> BodyHandler for WhatsAppBody<T> {
             _ => Err(Waist2Error::unknown_capability(&params.capability_id)),
         }?;
 
-        if is_delivery_probe
-            && let Some(mut receipt) = result.receipt
-        {
+        if is_delivery_probe && let Some(mut receipt) = result.receipt {
             receipt.detail = Some(
                 json!({
                     "d_art_ms": self.thresholds.d_art_ms,
@@ -957,14 +1153,20 @@ impl<T: WhatsAppTransport> BodyHandler for WhatsAppBody<T> {
         Ok(PerceptEmitResult { accepted: true })
     }
 
-    fn on_question(&mut self, params: QuestionAnswerParams) -> Result<QuestionAnswerResult, Waist2Error> {
+    fn on_question(
+        &mut self,
+        params: QuestionAnswerParams,
+    ) -> Result<QuestionAnswerResult, Waist2Error> {
         if params.audience.is_empty() {
             return Err(Waist2Error::undeclared_audience());
         }
         Ok(QuestionAnswerResult { accepted: true })
     }
 
-    fn on_shutdown(&mut self, _params: BodyShutdownParams) -> Result<BodyShutdownResult, Waist2Error> {
+    fn on_shutdown(
+        &mut self,
+        _params: BodyShutdownParams,
+    ) -> Result<BodyShutdownResult, Waist2Error> {
         Ok(BodyShutdownResult { accepted: true })
     }
 }
@@ -994,7 +1196,11 @@ fn build_outbound_context(
     let normalized_mentions: Vec<String> = mentions
         .iter()
         .filter(|m| !m.trim().is_empty())
-        .map(|m| parse_user_jid(m).map(|j| bare_jid_string(&j)).unwrap_or_else(|_| m.clone()))
+        .map(|m| {
+            parse_user_jid(m)
+                .map(|j| bare_jid_string(&j))
+                .unwrap_or_else(|_| m.clone())
+        })
         .collect();
     if !has_reply && normalized_mentions.is_empty() {
         return None;
@@ -1005,7 +1211,11 @@ fn build_outbound_context(
             .map(ToOwned::to_owned),
         participant: reply_to_participant
             .filter(|s| !s.trim().is_empty())
-            .map(|p| parse_user_jid(p).map(|j| bare_jid_string(&j)).unwrap_or_else(|_| p.to_owned())),
+            .map(|p| {
+                parse_user_jid(p)
+                    .map(|j| bare_jid_string(&j))
+                    .unwrap_or_else(|_| p.to_owned())
+            }),
         mentioned_jid: normalized_mentions,
         ..Default::default()
     })
@@ -1140,7 +1350,8 @@ mod live_system_place_tests {
     #[test]
     fn live_mode_refuses_non_probe_chat_speak_to_wa_system_and_keeps_probes_and_offline_ok() {
         // Live mode refuses non-probe chat.speak targeting wa:system with ERR_INVALID_PLACE.
-        let mut live_body = WhatsAppBody::offline(BodyId::new("body-whatsapp")).with_live_mode(true);
+        let mut live_body =
+            WhatsAppBody::offline(BodyId::new("body-whatsapp")).with_live_mode(true);
         let res = live_body
             .execute(speak_to_system(false))
             .expect("live execute returns receipt");
