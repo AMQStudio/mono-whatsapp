@@ -1856,6 +1856,7 @@ fn a_read_only_number_is_read_and_nothing_leaves_it() {
         let payload: serde_json::Value =
             serde_json::from_slice(percept.payload.as_bytes()).unwrap();
         assert_eq!(payload["chat_title"].as_str(), group.then_some("Kelas A"));
+        assert_eq!(payload["listen_only"], true, "and it says so");
     }
     assert!(body.transport().recorded.is_empty());
 }

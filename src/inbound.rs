@@ -371,6 +371,13 @@ impl InboundTranslator {
         }
     }
 
+    /// A group where only admins write, and this account is none.
+    fn only_admins_write(&self, chat: &Jid) -> bool {
+        self.group_announcements
+            .get(&bare_jid_string(chat))
+            .is_some_and(|&(announcement, own_admin)| announcement && !own_admin)
+    }
+
     /// Looks up a cached display/push name for `jid`.
     fn lookup_pushname(&self, jid: &Jid) -> Option<&str> {
         let bare = bare_jid_string(jid);
@@ -1042,6 +1049,9 @@ impl InboundTranslator {
         if is_from_me {
             payload_json["from_me"] = json!(true);
         }
+        if self.read_only || self.only_admins_write(chat_jid) {
+            payload_json["listen_only"] = json!(true);
+        }
 
         // People are known by the names they gave themselves, and groups/channels by theirs.
         let sender_name = if !inbound.info.push_name.is_empty() {
@@ -1105,11 +1115,7 @@ impl InboundTranslator {
             let own_actor = jid_to_actor(&own);
             named.iter().any(|n| n == &own_actor)
         });
-        let read_only_announcement = is_group
-            && self
-                .group_announcements
-                .get(&bare_jid_string(chat_jid))
-                .is_some_and(|&(is_ann, own_admin)| is_ann && !own_admin);
+        let read_only_announcement = is_group && self.only_admins_write(chat_jid);
         let addressees =
             if self.read_only || is_history || is_from_me || is_channel || read_only_announcement {
                 Vec::new()
