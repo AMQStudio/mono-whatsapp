@@ -11,6 +11,8 @@ In MonoHarness, open the plugin's page, or ask the assistant to connect WhatsApp
 
 Removing the device on the phone disconnects the assistant; link again to continue.
 
+People have the names of the address book on the phone. Photos, videos, voice messages, stickers and documents from before the number was linked are fetched from the phone when they are opened, so the phone has to be on and online for them. What can be seen only once WhatsApp gives to the phone alone.
+
 To let an assistant only read along, switch on **Read only** (`read_only = true`) before you link the number. It then sends nothing at all: no messages, reactions, read marks or typing.
 
 ## Build / test

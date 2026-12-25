@@ -1632,6 +1632,77 @@ fn status_json_reports_needs_pairing_without_a_session_and_opens_no_network() {
     assert!(!state_dir.join("session.db").exists());
 }
 
+/// People are called what the owner calls them in the address book, before the name they gave
+/// themselves, also where somebody mentions them.
+#[test]
+fn people_have_the_names_of_the_address_book() {
+    let contact = body_whatsapp::ContactName {
+        jids: vec!["6281111111@s.whatsapp.net".parse().unwrap()],
+        name: "Bu Ratih".to_owned(),
+        at_ms: 5,
+    };
+    let dir = tempfile::tempdir().expect("folder");
+    let mut names = body_whatsapp::Contacts::load_from_dir(dir.path());
+    names.learn(&contact);
+    names.save();
+
+    let boot_ms = 1_700_000_000_000;
+    let mut translator = InboundTranslator::new(boot_ms);
+    translator.contacts = body_whatsapp::Contacts::load_from_dir(dir.path());
+    let mut transport = OfflineWhatsAppTransport::new();
+    let (echo, mut stager) = (EchoRegistry::default(), MemoryBlobStager::default());
+    let said = inbound_msg(
+        "m-1",
+        "1203630123456@g.us",
+        "6281111111@s.whatsapp.net",
+        true,
+        false,
+        (boot_ms + 1_000) as i64,
+        wa::Message {
+            extended_text_message: buffa::MessageField::some(wa::message::ExtendedTextMessage {
+                text: Some("@6281111111 dan @62811111119".to_owned()),
+                context_info: buffa::MessageField::some(wa::ContextInfo {
+                    mentioned_jid: vec!["6281111111@s.whatsapp.net".to_owned()],
+                    stanza_id: Some("OLD".to_owned()),
+                    participant: Some("6281111111@s.whatsapp.net".to_owned()),
+                    quoted_message: buffa::MessageField::some(wa::Message {
+                        conversation: Some("jadi datang?".to_owned()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    let percept = translator
+        .translate_inbound(&said, &mut transport, &echo, &mut stager, "k")
+        .expect("a message");
+    let read = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).expect("json");
+    let shown = read(percept.payload.as_bytes());
+    assert_eq!(shown["sender_name"], "Bu Ratih");
+    assert_eq!(shown["text"], "@Bu Ratih dan @62811111119");
+    assert_eq!(
+        shown["mentions"],
+        json!([{ "name": "Bu Ratih", "me": false }])
+    );
+    assert_eq!(
+        shown["quoted_from"],
+        json!({ "name": "Bu Ratih", "me": false })
+    );
+
+    let (_, _, known) = translator
+        .person_known(&contact, &mut transport)
+        .expect("told");
+    assert_eq!(known.place.as_str(), "wa:dm:6281111111@s.whatsapp.net");
+    let known = read(known.payload.as_bytes());
+    assert_eq!(
+        (&known["type"], &known["sender_phone"], &known["history"]),
+        (&json!("person"), &json!("+6281111111"), &json!(true))
+    );
+}
+
 #[test]
 fn inbound_sets_addressees_and_audience_for_dm_ambient_group_reply_and_mention() {
     let boot_ms = 1_700_000_500_000u64;
@@ -2787,6 +2858,7 @@ fn a_group_is_known_before_anybody_writes_there() {
     let mut body = WhatsAppBody::offline(default_body_id());
     let mut translator = InboundTranslator::new(1_000);
     let group = body_whatsapp::transport::GroupSummary {
+        lids: Vec::new(),
         jid: "123@g.us".parse().unwrap(),
         title: "Kelas A".to_owned(),
         participants: vec!["628111@s.whatsapp.net".parse().unwrap()],

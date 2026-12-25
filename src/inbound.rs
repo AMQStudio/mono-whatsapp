@@ -24,6 +24,8 @@ use whatsapp_rust::wacore_binary::JidExt as _;
 use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::config::{DEFAULT_HISTORY_DAYS, DEFAULT_HISTORY_ENABLED, OFFLINE_HISTORY_THRESHOLD_MS};
+use crate::contacts::{ContactName, Contacts};
+use crate::files::Files;
 use crate::seen::EmittedLog;
 use crate::transport::{ChannelMessage, GroupSummary, WhatsAppTransport};
 use crate::types::{
@@ -260,10 +262,29 @@ pub struct InboundTranslator {
     group_announcements: HashMap<String, (bool, bool)>,
     channel_titles: HashMap<String, Option<String>>,
     pushnames: HashMap<String, String>,
+    pub contacts: Contacts,
+    pub files: Files,
     pub group_audience: GroupAudienceCache,
     pub poll_secrets: PollSecretCache,
     /// LIDs already reported once as having no known phone number.
     unmapped_lids_logged: HashSet<String>,
+}
+
+/// Writes `name` for the mention `@<account>`, but not where that is the beginning of a longer number.
+fn name_mention(text: &str, account: &str, name: &str) -> String {
+    let mention = format!("@{account}");
+    let mut parts = text.split(&mention);
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        if part.starts_with(|c: char| c.is_ascii_digit()) {
+            out.push_str(&mention);
+        } else {
+            out.push('@');
+            out.push_str(name);
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 /// What somebody said at `place`, without anything that only some messages have.
@@ -319,6 +340,8 @@ impl InboundTranslator {
             group_announcements: HashMap::new(),
             channel_titles: HashMap::new(),
             pushnames: HashMap::new(),
+            contacts: Contacts::default(),
+            files: Files::default(),
             group_audience: GroupAudienceCache::default(),
             poll_secrets: PollSecretCache::default(),
             unmapped_lids_logged: HashSet::new(),
@@ -424,6 +447,17 @@ impl InboundTranslator {
             .get(&bare)
             .or_else(|| self.pushnames.get(jid.user()))
             .map(String::as_str)
+    }
+
+    /// What a mention of `jid` reads like: a name, or else the phone number.
+    fn name_in_text(&self, jid: &Jid) -> String {
+        let name = self.contacts.name_of(jid);
+        name.or_else(|| self.lookup_pushname(jid))
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| match jid.is_pn() {
+                true => format!("+{}", jid.user()),
+                false => jid.user().to_owned(),
+            })
     }
 
     /// Returns `true` if `msg_timestamp_ms` predates `boot_timestamp_ms - grace_ms`.
@@ -687,6 +721,8 @@ impl InboundTranslator {
                 let Some(msg) = wmi.message.as_option() else {
                     continue;
                 };
+                let from = wmi.participant.as_deref().or(key.participant.as_deref());
+                (self.files).remember(msg_id, from.and_then(|jid| jid.parse().ok()), msg);
                 if !emitted_log.contains(&chat_key, msg_id) {
                     let is_from_me = key.from_me.unwrap_or(false);
                     let sender_jid = if is_from_me {
@@ -962,6 +998,10 @@ impl InboundTranslator {
             self.stable_jid(&source.chat, chat_alt, transport)
         };
         let base = inbound.message.get_base_message();
+        if !is_history {
+            let from = Some(source.sender.clone());
+            (self.files).remember(&inbound.info.id, from, &inbound.message);
+        }
 
         if !is_history
             && !is_from_me
@@ -1092,8 +1132,11 @@ impl InboundTranslator {
             payload_json["listen_only"] = json!(true);
         }
 
-        // People are known by the names they gave themselves, and groups/channels by theirs.
-        let sender_name = if !inbound.info.push_name.is_empty() {
+        // People are known by their names in the owner's address book, or else by the names they gave
+        // themselves, and groups/channels by theirs.
+        let sender_name = if let Some(name) = self.contacts.name_of(sender_jid) {
+            Some(name)
+        } else if !inbound.info.push_name.is_empty() {
             Some(inbound.info.push_name.as_str())
         } else {
             self.lookup_pushname(sender_jid)
@@ -1128,16 +1171,31 @@ impl InboundTranslator {
                 payload_json["chat_title"] = json!(title);
             }
         }
+        let mut named: Vec<ActorId> = Vec::new();
+        let mut mentions = Vec::new();
+        let own = transport.own_jid().map(|own| own.to_non_ad());
+        for written in named_jids.iter().filter_map(|raw| parse_user_jid(raw).ok()) {
+            let person = self.stable_jid(&written, None, transport);
+            // WhatsApp writes the number of an account where people see a name.
+            if let Some(text) = payload_json["text"].as_str() {
+                let name = self.name_in_text(&person);
+                payload_json["text"] = json!(name_mention(text, written.user(), &name));
+                mentions.push(json!({ "name": name, "me": own.as_ref() == Some(&person) }));
+            }
+            named.push(jid_to_actor(&person));
+        }
+        let quoted = context_of(inbound.message.get_base_message())
+            .filter(|ctx| ctx.quoted_message.is_set())
+            .and_then(|ctx| parse_user_jid(ctx.participant.as_deref()?).ok());
+        if let Some(quoted) = quoted {
+            let person = self.stable_jid(&quoted, None, transport);
+            payload_json["quoted_from"] =
+                json!({ "name": self.name_in_text(&person), "me": own.as_ref() == Some(&person) });
+        }
+        if !mentions.is_empty() {
+            payload_json["mentions"] = json!(mentions);
+        }
         let payload_bytes = serde_json::to_vec(&payload_json).ok()?;
-
-        let named: Vec<ActorId> = named_jids
-            .into_iter()
-            .filter_map(|raw| parse_user_jid(&raw).ok())
-            .map(|j| {
-                let j = self.stable_jid(&j, None, transport);
-                jid_to_actor(&j)
-            })
-            .collect();
 
         let correlation_id = reply_to_pid
             .as_deref()
@@ -1179,6 +1237,59 @@ impl InboundTranslator {
         })))
     }
 
+    /// The account of the plugin itself, as somebody to tell the harness of.
+    pub fn own_contact(transport: &dyn WhatsAppTransport) -> Option<ContactName> {
+        let own = transport.own_jid()?.to_non_ad();
+        let name = format!("+{}", own.user());
+        let mut jids = vec![own];
+        jids.extend(transport.own_lid().map(|lid| lid.to_non_ad()));
+        Some(ContactName {
+            jids,
+            name,
+            at_ms: 0,
+        })
+    }
+
+    /// Tells the harness what the owner calls somebody. It goes where old messages go: nobody is
+    /// asked to answer.
+    pub fn person_known(
+        &mut self,
+        contact: &ContactName,
+        transport: &mut dyn WhatsAppTransport,
+    ) -> Option<(String, String, PerceptEmitParams)> {
+        let person = self.stable_jid(contact.jids.first()?, contact.jids.get(1), transport);
+        let chat = bare_jid_string(&person);
+        let mut accounts: BTreeSet<&str> = contact.jids.iter().map(Jid::user).collect();
+        accounts.insert(person.user());
+        let count = accounts.len();
+        let mut payload = json!({
+            "type": "person",
+            "sender_name": contact.name,
+            "accounts": accounts,
+            "text": "",
+            "history": true,
+        });
+        if transport
+            .own_jid()
+            .is_some_and(|own| own.user() == person.user())
+        {
+            payload["me"] = json!(true);
+        }
+        if let Some(number) = chat.strip_suffix("@s.whatsapp.net") {
+            payload["sender_phone"] = json!(format!("+{number}"));
+        }
+        let actor = jid_to_actor(&person);
+        let percept = percept_of(
+            format!("wa-person-{chat}-{}-{count}", contact.at_ms),
+            actor.clone(),
+            jid_to_place(&person),
+            Audience::new([actor, ActorId::new("soul")]),
+            contact.at_ms,
+            serde_json::to_vec(&payload).ok()?,
+        );
+        Some((chat, format!("person-{}-{count}", contact.at_ms), percept))
+    }
+
     /// Tells the harness of a group before anybody writes there, so that the owner can speak of it
     /// by its name. It goes where old messages go: nobody is asked to answer.
     pub fn group_known(
@@ -1186,7 +1297,6 @@ impl InboundTranslator {
         group: &GroupSummary,
         transport: &mut dyn WhatsAppTransport,
     ) -> Option<(String, String, PerceptEmitParams)> {
-        const KNOWN: &str = "known";
         let own = transport
             .own_jid()
             .map(|own| jid_to_actor(&own.to_non_ad()));
@@ -1200,19 +1310,28 @@ impl InboundTranslator {
             "text": "",
             "history": true,
         });
+        let members: Vec<Value> = (group.lids.iter())
+            .map(|(lid, phone)| {
+                let name = (self.contacts.name_of(phone)).or_else(|| self.lookup_pushname(phone));
+                json!({ "accounts": [lid.user(), phone.user()], "name": name, "phone": format!("+{}", phone.user()) })
+            })
+            .collect();
+        // Told anew when somebody joins or leaves.
+        let known = format!("known-{}", members.len());
+        payload["members"] = json!(members);
         if self.read_only || self.only_admins_write(&group.jid) {
             payload["listen_only"] = json!(true);
         }
         let chat = bare_jid_string(&group.jid);
         let percept = percept_of(
-            format!("wa-group-{chat}"),
+            format!("wa-group-{chat}-{known}"),
             jid_to_actor(&group.jid),
             jid_to_place(&group.jid),
             Audience::new(audience),
             group.made_at_ms,
             serde_json::to_vec(&payload).ok()?,
         );
-        Some((chat, KNOWN.to_owned(), percept))
+        Some((chat, known, percept))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1292,6 +1411,7 @@ impl InboundTranslator {
                     "kind": "image",
                     "message_id": msg_id,
                     "caption": img.caption,
+                    "seen_once": inbound.message.is_view_once().then_some(true),
                     "mime_type": img.mimetype,
                     "file_length": img.file_length,
                     "media": media_meta,
@@ -1323,6 +1443,7 @@ impl InboundTranslator {
                     "kind": if is_gif { "gif" } else { "video" },
                     "message_id": msg_id,
                     "caption": vid.caption,
+                    "seen_once": inbound.message.is_view_once().then_some(true),
                     "mime_type": vid.mimetype,
                     "seconds": vid.seconds,
                     "gif_playback": vid.gif_playback,
@@ -1589,6 +1710,23 @@ impl InboundTranslator {
             .collect();
         Some(selected)
     }
+}
+
+/// What a message says about the message that it answers.
+fn context_of(message: &wa::Message) -> Option<&wa::ContextInfo> {
+    macro_rules! first_of {
+        ($($field:ident),*) => {
+            None$(.or_else(|| message.$field.as_option()?.context_info.as_option()))*
+        };
+    }
+    first_of!(
+        extended_text_message,
+        image_message,
+        video_message,
+        audio_message,
+        document_message,
+        sticker_message
+    )
 }
 
 fn extract_context_fields(
