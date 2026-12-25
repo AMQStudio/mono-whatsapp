@@ -749,6 +749,7 @@ impl WhatsAppTransport for FakePhone {
                     .as_deref()
                     .is_some_and(|o| admins.iter().any(|a| bare_jid_string(&a.to_non_ad()) == o));
                 Some(GroupSummary {
+                    lids: Vec::new(),
                     jid: id.parse().ok()?,
                     title: title.clone(),
                     participants: members.clone(),

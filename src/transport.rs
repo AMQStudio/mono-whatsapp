@@ -43,6 +43,8 @@ pub struct GroupSummary {
     pub jid: Jid,
     pub title: String,
     pub participants: Vec<Jid>,
+    /// The id that a mention of a member has, and the account with the phone number.
+    pub lids: Vec<(Jid, Jid)>,
     /// `true` when only admins can send messages (including community announcement subgroups).
     pub is_announcement: bool,
     /// `true` when the linked own account is an admin or super-admin of this group.
@@ -74,6 +76,11 @@ pub struct ChannelMessage {
 pub trait WhatsAppTransport {
     /// Own logged-in bare JID if available.
     fn own_jid(&self) -> Option<Jid>;
+
+    /// The other id of this account, which WhatsApp writes in groups.
+    fn own_lid(&self) -> Option<Jid> {
+        None
+    }
 
     /// Sends a text message (optionally with `ContextInfo` for quote-reply / mentions).
     fn send_text(
@@ -235,6 +242,10 @@ impl<T: WhatsAppTransport> WhatsAppTransport for Guarded<T> {
         self.inner.own_jid()
     }
 
+    fn own_lid(&self) -> Option<Jid> {
+        self.inner.own_lid()
+    }
+
     fn send_text(
         &mut self,
         chat: &Jid,
@@ -388,6 +399,10 @@ impl LiveWhatsAppTransport {
 impl WhatsAppTransport for LiveWhatsAppTransport {
     fn own_jid(&self) -> Option<Jid> {
         self.client.pn().or_else(|| self.client.lid())
+    }
+
+    fn own_lid(&self) -> Option<Jid> {
+        self.client.lid()
     }
 
     fn send_text(
@@ -650,6 +665,14 @@ impl WhatsAppTransport for LiveWhatsAppTransport {
                 GroupSummary {
                     jid: m.id.to_non_ad(),
                     title: m.subject,
+                    lids: (m.participants.iter())
+                        .filter_map(|p| {
+                            let lid = p.lid.as_ref().unwrap_or(&p.jid);
+                            let phone = p.phone_number.as_ref().unwrap_or(&p.jid);
+                            (lid.is_lid() && phone.is_pn())
+                                .then(|| (lid.to_non_ad(), phone.to_non_ad()))
+                        })
+                        .collect(),
                     participants: m
                         .participants
                         .into_iter()
@@ -1070,6 +1093,7 @@ impl WhatsAppTransport for OfflineWhatsAppTransport {
                 let jid: Jid = id.parse().ok()?;
                 let participants = self.group_participants.get(id).cloned().unwrap_or_default();
                 Some(GroupSummary {
+                    lids: Vec::new(),
                     jid,
                     title: title.clone(),
                     participants,
