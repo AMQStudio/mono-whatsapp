@@ -1,3 +1,5 @@
+kind = "adapter"
+
 [contributes.capabilities."approval.prompt"]
 kind = "write"
 spill = false

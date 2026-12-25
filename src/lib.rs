@@ -4,8 +4,10 @@
 
 pub mod body;
 pub mod config;
+pub mod contacts;
 #[cfg(feature = "fake-phone")]
 pub mod fake_phone;
+pub mod files;
 pub mod inbound;
 pub mod seen;
 pub mod transport;
@@ -16,6 +18,8 @@ pub use config::{
     DEFAULT_HISTORY_DAYS, DEFAULT_HISTORY_ENABLED, OFFLINE_HISTORY_THRESHOLD_MS,
     WhatsAppPluginConfig, default_session_db_path, resolve_state_dir_from_env,
 };
+pub use contacts::{ContactName, Contacts};
+pub use files::{FileRef, Files, NextMessage};
 pub use inbound::{
     BlobStager, CachedPoll, GroupAudienceCache, HistorySyncBatch, InboundAction, InboundTranslator,
     MemoryBlobStager, OldestChatMessage, PendingApprovalBinding, PendingApprovalPromptMap,

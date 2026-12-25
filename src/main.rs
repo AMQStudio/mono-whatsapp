@@ -14,16 +14,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(feature = "fake-phone")]
 use body_whatsapp::ChannelMessage;
 use body_whatsapp::{
-    BlobStager, DEFAULT_BODY_ID, EmittedLog, InboundAction, InboundTranslator,
-    LiveWhatsAppTransport, MemoryBlobLookup, OnDemandLog, UnreadMessage, WhatsAppBody,
-    WhatsAppPluginConfig, WhatsAppTransport, bare_jid_string, jid_to_place,
+    BlobStager, ContactName, Contacts, DEFAULT_BODY_ID, EmittedLog, FileRef, Files, InboundAction,
+    InboundTranslator, LiveWhatsAppTransport, MemoryBlobLookup, OnDemandLog, UnreadMessage,
+    WhatsAppBody, WhatsAppPluginConfig, WhatsAppTransport, bare_jid_string, jid_to_place,
     resolve_state_dir_from_env,
 };
 use crossterm::event::{self, Event as CrosstermEvent, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::tty::IsTty;
 use monoharness_body_kit::PersistentBodyRuntime;
 use monoharness_body_sdk::{
-    BlobPutResult, BodyId, InboundFrame, OutboundBuilder, RpcId, Waist2Response, parse_inbound_line,
+    BlobGetParams, BlobGetResult, BlobPutResult, BodyId, InboundFrame, OpaquePayload,
+    OutboundBuilder, RpcId, Waist2Error, Waist2Request, Waist2Response, parse_inbound_line,
+    sha256_hex,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -31,8 +33,16 @@ use tokio::sync::{mpsc, oneshot};
 use whatsapp_rust::bot::Bot;
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::store::SqliteStore;
+use whatsapp_rust::sync_task::MajorSyncTask;
+use whatsapp_rust::wacore::appstate::hash::HashState;
+use whatsapp_rust::wacore::appstate::patch_decode::WAPatchName;
+use whatsapp_rust::wacore::store::traits::AppSyncStore as _;
 use whatsapp_rust::wacore::types::events::{ConnectFailureReason, Event, EventKind};
 
+/// How long after the phone was linked the first full connection may take.
+const LINKED_PATIENCE: Duration = Duration::from_secs(10);
+/// How long closing that connection may take.
+const SHUTDOWN_PATIENCE: Duration = Duration::from_secs(5);
 const DEFAULT_PAIR_TIMEOUT_SECS: u64 = 120;
 const EXIT_CODE_TIMEOUT: i32 = 124;
 const EXIT_CODE_CANCELLED: i32 = 130;
@@ -583,6 +593,12 @@ async fn run_pair_command(
                     }
                     Event::PairSuccess(_) => {
                         pair_succeeded.store(true, Ordering::Release);
+                        // The phone says it is linked. Whoever looks at the code must not wait for
+                        // the first full connection, which can take minutes with much history.
+                        tokio::spawn(async move {
+                            tokio::time::sleep(LINKED_PATIENCE).await;
+                            let _ = signal_tx.send(PairSignal::Connected).await;
+                        });
                         if json_mode {
                             emit_pair_json(serde_json::json!({
                                 "event": "live_status",
@@ -742,7 +758,7 @@ async fn run_pair_command(
                 Some(PairSignal::Connected) => {
                     // Allow persistence manager to flush Signal/ADV keys cleanly to SQLite.
                     tokio::time::sleep(Duration::from_secs(3)).await;
-                    handle.shutdown().await;
+                    let _ = tokio::time::timeout(SHUTDOWN_PATIENCE, handle.shutdown()).await;
                     PairOutcome::Connected
                 }
                 Some(PairSignal::Exhausted) => {
@@ -780,7 +796,8 @@ async fn run_pair_command(
             }
             PairOutcome::TimedOut
         }
-        _ = cancel_rx.recv() => {
+        // Without a keyboard to watch the sender is gone, which is not a wish to cancel.
+        Some(()) = cancel_rx.recv() => {
             handle.shutdown().await;
             if !existed_before_pair && !pair_succeeded.load(Ordering::Acquire) {
                 cleanup_db = true;
@@ -1068,6 +1085,7 @@ async fn run_with_fake_phone(
         body_id,
         config,
         state_dir,
+        None,
     )
     .await
 }
@@ -1139,6 +1157,12 @@ async fn run_live_stdio(
         .await
         .map_err(|e| format!("failed to open WhatsApp SQLite store '{db_str}': {e}"))?;
 
+    let known = effective_state_dir(&db_path).map(|dir| Contacts::load_from_dir(&dir));
+    let has_names = known.is_some_and(|names| !names.is_empty());
+    if !has_names {
+        forget_contact_version(&store).await;
+    }
+
     let boot_ts_ms = now_epoch_ms();
     let (live_tx, live_rx) = std::sync::mpsc::channel::<ServeEvent>();
     let (history_tx, history_rx) = std::sync::mpsc::channel::<ServeEvent>();
@@ -1147,7 +1171,10 @@ async fn run_live_stdio(
     if !config.history {
         builder = builder.skip_history_sync();
     }
+    let files =
+        effective_state_dir(&db_path).map_or_else(Files::default, |dir| Files::load_from_dir(&dir));
     let session = db_path.clone();
+    let names_asked = AtomicBool::new(has_names);
     let bot = builder
         .on_qr_code(|code, timeout| async move {
             render_qr_to_stderr(&code, timeout);
@@ -1162,12 +1189,24 @@ async fn run_live_stdio(
                 EventKind::LoggedOut,
                 EventKind::ConnectFailure,
                 EventKind::HistorySync,
+                EventKind::ContactUpdate,
             ],
-            move |event, _client| {
+            move |event, client| {
                 match &*event {
                     Event::LoggedOut(_) => end_unlinked(&session),
                     Event::ConnectFailure(why) if why.reason.is_logged_out() => {
                         end_unlinked(&session)
+                    }
+                    // The names came while the phone was linked, before anybody was here to hear them.
+                    Event::Connected(_) if !names_asked.swap(true, Ordering::AcqRel) => {
+                        tokio::spawn(async move {
+                            client
+                                .process_sync_task(MajorSyncTask::AppStateSync {
+                                    name: WAPatchName::CriticalUnblockLow,
+                                    full_sync: true,
+                                })
+                                .await;
+                        });
                     }
                     _ => {}
                 }
@@ -1190,15 +1229,104 @@ async fn run_live_stdio(
     let transport =
         LiveWhatsAppTransport::new(bot_handle.client(), tokio::runtime::Handle::current());
     let state_dir = effective_state_dir(&db_path);
+    let fetch = FetchFile::new(files, bot_handle.client());
     serve(
-        transport, live_rx, history_rx, boot_ts_ms, body_id, config, state_dir,
+        transport,
+        live_rx,
+        history_rx,
+        boot_ts_ms,
+        body_id,
+        config,
+        state_dir,
+        Some(fetch),
     )
     .await?;
     bot_handle.shutdown().await;
     Ok(())
 }
 
+/// WhatsApp gives the whole address book only to a device that has seen nothing of it. One that has
+/// lost the names, or heard them while nobody kept them, starts from the beginning.
+async fn forget_contact_version(store: &SqliteStore) {
+    let book = WAPatchName::CriticalUnblockLow.as_str();
+    if let Err(err) = store.set_version(book, HashState::default()).await {
+        eprintln!("whatsapp: the address book is not read anew: {err}");
+    }
+}
+
+/// Writes what the WhatsApp library warns about to the log of the gateway.
+struct Warnings;
+
+impl log::Log for Warnings {
+    fn enabled(&self, about: &log::Metadata) -> bool {
+        about.level() <= log::max_level()
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            eprintln!("whatsapp library: {}", record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// Answers `blob/get` for the file of a message beside everything else, for the phone may take long.
+struct FetchFile {
+    files: Files,
+    client: Arc<whatsapp_rust::Client>,
+}
+
+impl FetchFile {
+    fn new(files: Files, client: Arc<whatsapp_rust::Client>) -> Self {
+        Self { files, client }
+    }
+
+    /// `false` when `line` asks for something else.
+    fn takes(&self, line: &str, answers: &mpsc::Sender<String>) -> bool {
+        if !line.contains("blob/get") {
+            return false;
+        }
+        let Ok(asked) = serde_json::from_str::<Waist2Request<BlobGetParams>>(line) else {
+            return false;
+        };
+        let Some(of) = FileRef::parse(&asked.params.blob_ref) else {
+            return false;
+        };
+        let (files, client, answers) = (
+            self.files.clone(),
+            Arc::clone(&self.client),
+            answers.clone(),
+        );
+        tokio::spawn(async move {
+            let answer = match files.fetch(&client, &of).await {
+                Ok(bytes) => Waist2Response::ok(
+                    asked.id,
+                    BlobGetResult {
+                        blob_ref: asked.params.blob_ref,
+                        sha256: sha256_hex(&bytes),
+                        byte_len: bytes.len() as u64,
+                        bytes: Some(OpaquePayload(bytes)),
+                    },
+                ),
+                Err(why) => {
+                    eprintln!("whatsapp: a file was not fetched: {why}");
+                    Waist2Response::err(
+                        asked.id,
+                        Waist2Error::invalid_receipt_transition(format!("file not found: {why}")),
+                    )
+                }
+            };
+            if let Ok(line) = serde_json::to_string(&answer) {
+                let _ = answers.send(line).await;
+            }
+        });
+        true
+    }
+}
+
 /// Carries messages between WhatsApp and the gateway until the gateway closes the line.
+#[allow(clippy::too_many_arguments)]
 async fn serve<T: WhatsAppTransport + Send + 'static>(
     transport: T,
     live_rx: std::sync::mpsc::Receiver<ServeEvent>,
@@ -1207,6 +1335,7 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
     body_id: String,
     config: WhatsAppPluginConfig,
     state_dir: Option<PathBuf>,
+    files: Option<FetchFile>,
 ) -> Result<(), String> {
     let rt_handle = tokio::runtime::Handle::current();
     let blob_lookup = MemoryBlobLookup::default();
@@ -1292,6 +1421,8 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
     let ev_pending = Arc::clone(&pending_outbound);
     let ev_outbound = Arc::clone(&outbound_builder);
     let ev_rt = rt_handle.clone();
+    let files = files.map(Arc::new);
+    let fetch_of_events = files.clone();
     let event_worker = tokio::task::spawn_blocking(move || {
         use std::collections::VecDeque;
         use std::sync::mpsc::RecvTimeoutError;
@@ -1307,6 +1438,12 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
             .with_grace_ms(grace_ms)
             .with_history(history_enabled, history_days)
             .with_read_only(read_only);
+        if let Some(fetch) = &fetch_of_events {
+            translator.files = fetch.files.clone();
+        }
+        translator.contacts = state_dir
+            .as_deref()
+            .map_or_else(Contacts::default, Contacts::load_from_dir);
         let mut stager = StdioBlobStager {
             rt: ev_rt.clone(),
             outbound: Arc::clone(&ev_outbound),
@@ -1502,9 +1639,45 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
                 #[cfg(feature = "fake-phone")]
                 ServeEvent::ChannelMessages(_) => {}
                 ServeEvent::Wa(event) => match &*event {
+                    Event::ContactUpdate(update) => {
+                        let Some(contact) = ContactName::of(update) else {
+                            return;
+                        };
+                        translator.contacts.learn(&contact);
+                        translator.contacts.save();
+                        let known = {
+                            let mut body_guard = ev_body.lock().expect("body lock");
+                            let (transport, _, _) = body_guard.inbound_context_mut();
+                            translator.person_known(&contact, transport)
+                        };
+                        if let Some(item) = known
+                            && !emitted_log.contains(&item.0, &item.1)
+                        {
+                            pending_chunks.push_back(PendingChunk {
+                                spool_path: None,
+                                items: VecDeque::from([item]),
+                                failed: false,
+                            });
+                        }
+                    }
                     Event::Connected(_) => {
                         eprintln!("WhatsApp live session connected.");
                         know_groups(translator, emitted_log, pending_chunks);
+                        let own = {
+                            let mut body_guard = ev_body.lock().expect("body lock");
+                            let (transport, _, _) = body_guard.inbound_context_mut();
+                            InboundTranslator::own_contact(transport)
+                                .and_then(|own| translator.person_known(&own, transport))
+                        };
+                        if let Some(own) = own
+                            && !emitted_log.contains(&own.0, &own.1)
+                        {
+                            pending_chunks.push_back(PendingChunk {
+                                spool_path: None,
+                                items: VecDeque::from([own]),
+                                failed: false,
+                            });
+                        }
                         let channels = {
                             let mut body_guard = ev_body.lock().expect("body lock");
                             let (transport, _, _) = body_guard.inbound_context_mut();
@@ -1803,6 +1976,9 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
                                 }
                             }
                             Ok(InboundFrame::Request(_)) | Err(_) => {
+                                if files.as_ref().is_some_and(|f| f.takes(trimmed, &stdout_tx)) {
+                                    continue;
+                                }
                                 if rpc_tx.send(trimmed.to_owned()).await.is_err() {
                                     break;
                                 }
@@ -1828,6 +2004,9 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
 }
 
 fn main() {
+    if log::set_logger(&Warnings).is_ok() {
+        log::set_max_level(log::LevelFilter::Warn);
+    }
     let config = match WhatsAppPluginConfig::load_or_init_from_env() {
         Ok(cfg) => cfg,
         Err(err) => {
