@@ -1,13 +1,26 @@
 # Mono-WhatsApp
 
-WhatsApp Web Waist-2 (`monoharness.body.v1`) body binary `body-whatsapp` (powered by `whatsapp-rust 0.7`) — extracted from MonoHarness `plugins/whatsapp` into its own repository. Plugin id in MonoHarness Gateway remains `whatsapp`; binary name, config name (`plugins/whatsapp.toml` via `MONOHARNESS_PLUGIN_CONFIG`), state/session directory (`MONOHARNESS_PLUGIN_STATE_DIR`), pairing storage, and wire format are unchanged, so an existing paired session keeps working.
+Connects a WhatsApp number to an assistant of MonoHarness. The assistant can read the chats of that number and, unless it is read only, answer in them. It links like WhatsApp Web, as one of the number's linked devices, through [`whatsapp-rust`](https://github.com/oxidezap/whatsapp-rust); this is not Meta's official Business API.
+
+## Link a number
+
+In MonoHarness, open the plugin's page, or ask the assistant to connect WhatsApp. Then, on the phone, open **WhatsApp → Linked devices → Link a device** and
+
+- scan the QR code, when MonoHarness is open on another screen, or
+- choose **Link with phone number instead** and type the code, when it is open on the same phone.
+
+Removing the device on the phone disconnects the assistant; link again to continue.
+
+To let an assistant only read along, switch on **Read only** (`read_only = true`) before you link the number. It then sends nothing at all: no messages, reactions, read marks or typing.
 
 ## Build / test
 
-Requires the sibling SDK repository (unpublished gate, see `EXTRACTION.md`):
+Needs [`mono-sdk`](https://github.com/AMQStudio/mono-sdk) in a folder next to this one:
 
 ```sh
-# layout: <staging>/Mono-SDK  <staging>/Mono-WhatsApp
+git clone https://github.com/AMQStudio/mono-sdk
+git clone https://github.com/AMQStudio/mono-whatsapp
+cd mono-whatsapp
 cargo test
 cargo build --release   # produces body-whatsapp
 ```
@@ -18,7 +31,7 @@ Offline smoke (no paired session, pure NDJSON on stdout):
 ./target/release/body-whatsapp --offline   # answer body/discover on stdin
 ```
 
-Pairing (interactive, unchanged):
+Link from a terminal, without MonoHarness:
 
 ```sh
 ./target/release/body-whatsapp pair        # QR / phone-number pairing to stderr
