@@ -73,7 +73,7 @@ jobs:
           STAGE="mono-whatsapp-${TAG}-${TARGET}"
           mkdir -p "${STAGE}"
           cp "mono-whatsapp/target/${TARGET}/release/body-whatsapp" "${STAGE}/body-whatsapp"
-          cp mono-whatsapp/LICENSE mono-whatsapp/README.md mono-whatsapp/mono.plugin.toml "${STAGE}/"
+          cp mono-whatsapp/LICENSE mono-whatsapp/README.md mono-whatsapp/mono.plugin.toml mono-whatsapp/plugin-metadata.json "${STAGE}/"
           tar -czf "${STAGE}.tar.gz" "${STAGE}"
           sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
           {
@@ -93,7 +93,7 @@ jobs:
           $stage = "mono-whatsapp-$tag-$env:TARGET"
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
           Copy-Item "mono-whatsapp\target\$env:TARGET\release\body-whatsapp.exe" "$stage\body-whatsapp.exe"
-          Copy-Item mono-whatsapp\LICENSE, mono-whatsapp\README.md, mono-whatsapp\mono.plugin.toml "$stage\"
+          Copy-Item mono-whatsapp\LICENSE, mono-whatsapp\README.md, mono-whatsapp\mono.plugin.toml, mono-whatsapp\plugin-metadata.json "$stage\"
           Compress-Archive -Path $stage -DestinationPath "$stage.zip" -Force
           $hash = (Get-FileHash -Path "$stage.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $stage.zip" | Set-Content -Path "$stage.zip.sha256" -NoNewline
