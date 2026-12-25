@@ -2,6 +2,7 @@
 //! suppression, group audience caching, poll vote decryption, and attachment staging.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -12,19 +13,22 @@ use monoharness_body_sdk::{
     Waist2Headers, sha256_hex,
 };
 use serde_json::{Value, json};
+use whatsapp_rust::Jid;
 use whatsapp_rust::wacore::poll::{
     PollVoteAddressing, PollVoteCiphertext, compute_option_hash, decrypt_poll_vote_with_fallback,
 };
 use whatsapp_rust::wacore::proto_helpers::MessageExt as _;
-use whatsapp_rust::wacore::types::events::InboundMessage;
+use whatsapp_rust::wacore::types::events::{InboundMessage, LazyHistorySync};
+use whatsapp_rust::wacore::types::message::{MessageInfo, MessageSource};
 use whatsapp_rust::wacore_binary::JidExt as _;
-use whatsapp_rust::Jid;
 use whatsapp_rust::waproto::whatsapp as wa;
 
-use crate::transport::WhatsAppTransport;
+use crate::config::{DEFAULT_HISTORY_DAYS, DEFAULT_HISTORY_ENABLED, OFFLINE_HISTORY_THRESHOLD_MS};
+use crate::seen::EmittedLog;
+use crate::transport::{ChannelMessage, GroupSummary, WhatsAppTransport};
 use crate::types::{
-    INLINE_ATTACHMENT_CAP_BYTES, PRE_BOOT_GRACE_MS, bare_jid_string, jid_to_actor, jid_to_place,
-    parse_user_jid,
+    INLINE_ATTACHMENT_CAP_BYTES, PRE_BOOT_GRACE_MS, bare_jid_string, chat_kind_for_jid,
+    is_status_broadcast, jid_to_actor, jid_to_place, parse_user_jid,
 };
 
 /// Stages large outbound-to-Gateway media payloads (`> 256 KiB`) via `blob/put`.
@@ -221,19 +225,84 @@ impl PendingApprovalPromptMap {
 #[derive(Debug, Clone, PartialEq)]
 pub enum InboundAction {
     PerceptEmit(Box<PerceptEmitParams>),
-    ApprovalResolve(ApprovalResolveParams),
+    ApprovalResolve(Box<ApprovalResolveParams>),
 }
 
-/// Translates live `whatsapp-rust` [`InboundMessage`]s into Waist-2 `percept/emit` or
-/// `approval/resolve` payloads.
+/// Oldest message seen for a chat inside a history sync batch (anchor for PDO on-demand fetch).
+#[derive(Debug, Clone)]
+pub struct OldestChatMessage {
+    pub chat_jid: Jid,
+    pub msg_id: String,
+    pub from_me: bool,
+    pub timestamp_ms: i64,
+}
+
+/// Result of translating one [`LazyHistorySync`] chunk.
+#[derive(Debug, Default)]
+pub struct HistorySyncBatch {
+    /// `(chat_key, msg_id, percept)` items ordered oldest-first per chat.
+    pub percepts: Vec<(String, String, PerceptEmitParams)>,
+    /// Oldest message per conversation seen in this chunk.
+    pub oldest_per_chat: Vec<OldestChatMessage>,
+}
+
+/// Translates live, offline, history-sync, and channel WhatsApp messages into Waist-2
+/// `percept/emit` or `approval/resolve` payloads.
 #[derive(Debug)]
 pub struct InboundTranslator {
     boot_timestamp_ms: u64,
     grace_ms: u64,
+    history_enabled: bool,
+    history_days: u32,
+    read_only: bool,
+    group_titles: HashMap<String, Option<String>>,
+    /// `chat_jid -> (is_announcement, own_is_admin)`.
+    group_announcements: HashMap<String, (bool, bool)>,
+    channel_titles: HashMap<String, Option<String>>,
+    pushnames: HashMap<String, String>,
     pub group_audience: GroupAudienceCache,
     pub poll_secrets: PollSecretCache,
     /// LIDs already reported once as having no known phone number.
     unmapped_lids_logged: HashSet<String>,
+}
+
+/// What somebody said at `place`, without anything that only some messages have.
+fn percept_of(
+    idempotency_key: impl Into<String>,
+    actor: ActorId,
+    place: monoharness_body_sdk::PlaceId,
+    audience: Audience,
+    at_ms: u64,
+    payload: Vec<u8>,
+) -> PerceptEmitParams {
+    let length = payload.len() as u64;
+    PerceptEmitParams {
+        headers: Waist2Headers::new(idempotency_key),
+        actor: actor.clone(),
+        origin_actor: Some(OriginActor::new(actor)),
+        channel: Some(ChannelId::new(place.as_str())),
+        place,
+        audience: Some(audience),
+        timestamp_ms: Time::from_millis(at_ms),
+        payload: OpaquePayload::from_bytes(payload),
+        taint: Taint::Untrusted,
+        addressees: Vec::new(),
+        named: Vec::new(),
+        orient: Vec::new(),
+        reply_to: None,
+        correlation_id: None,
+        delta_obs: None,
+        channel_prediction: None,
+        length: Some(length),
+        negative_flag: None,
+        repair: None,
+        continued_attention: None,
+        f_modal: None,
+        embeddings: Vec::new(),
+        attachments: Vec::new(),
+        dialogue_act_gap: None,
+        peer_expertise_margin: None,
+    }
 }
 
 impl InboundTranslator {
@@ -243,6 +312,13 @@ impl InboundTranslator {
         Self {
             boot_timestamp_ms,
             grace_ms: PRE_BOOT_GRACE_MS,
+            history_enabled: DEFAULT_HISTORY_ENABLED,
+            history_days: DEFAULT_HISTORY_DAYS,
+            read_only: false,
+            group_titles: HashMap::new(),
+            group_announcements: HashMap::new(),
+            channel_titles: HashMap::new(),
+            pushnames: HashMap::new(),
             group_audience: GroupAudienceCache::default(),
             poll_secrets: PollSecretCache::default(),
             unmapped_lids_logged: HashSet::new(),
@@ -288,6 +364,68 @@ impl InboundTranslator {
         self
     }
 
+    /// Configures history retention (`enabled = false` switches history off; `days = 0` keeps all).
+    #[must_use]
+    pub const fn with_history(mut self, enabled: bool, days: u32) -> Self {
+        self.history_enabled = enabled;
+        self.history_days = days;
+        self
+    }
+
+    /// Addresses no message to the assistant: it is only to be read.
+    #[must_use]
+    pub const fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Seeds a known group title.
+    pub fn set_group_title(&mut self, jid: &Jid, title: impl Into<String>) {
+        let title = title.into();
+        if !title.is_empty() {
+            self.group_titles.insert(bare_jid_string(jid), Some(title));
+        }
+    }
+
+    /// Records whether a group is an announcement group and whether the own number is an admin.
+    pub fn set_group_announcement(&mut self, jid: &Jid, is_announcement: bool, own_is_admin: bool) {
+        self.group_announcements
+            .insert(bare_jid_string(jid), (is_announcement, own_is_admin));
+    }
+
+    /// Seeds a known channel (newsletter) title.
+    pub fn set_channel_title(&mut self, jid: &Jid, title: impl Into<String>) {
+        let title = title.into();
+        if !title.is_empty() {
+            self.channel_titles
+                .insert(bare_jid_string(jid), Some(title));
+        }
+    }
+
+    /// Seeds a known display/push name for a sender JID.
+    pub fn set_pushname(&mut self, jid_or_id: &str, name: impl Into<String>) {
+        let name = name.into();
+        if !jid_or_id.is_empty() && !name.is_empty() {
+            self.pushnames.insert(jid_or_id.to_owned(), name);
+        }
+    }
+
+    /// A group where only admins write, and this account is none.
+    fn only_admins_write(&self, chat: &Jid) -> bool {
+        self.group_announcements
+            .get(&bare_jid_string(chat))
+            .is_some_and(|&(announcement, own_admin)| announcement && !own_admin)
+    }
+
+    /// Looks up a cached display/push name for `jid`.
+    fn lookup_pushname(&self, jid: &Jid) -> Option<&str> {
+        let bare = bare_jid_string(jid);
+        self.pushnames
+            .get(&bare)
+            .or_else(|| self.pushnames.get(jid.user()))
+            .map(String::as_str)
+    }
+
     /// Returns `true` if `msg_timestamp_ms` predates `boot_timestamp_ms - grace_ms`.
     #[must_use]
     pub fn is_pre_boot(&self, msg_timestamp_ms: u64) -> bool {
@@ -295,8 +433,34 @@ impl InboundTranslator {
         msg_timestamp_ms < cutoff
     }
 
+    /// Returns the oldest timestamp (ms) kept by history settings (`Some(0)` = all, `None` = off).
+    #[must_use]
+    pub fn history_cutoff_ms(&self) -> Option<u64> {
+        if !self.history_enabled {
+            return None;
+        }
+        if self.history_days == 0 {
+            return Some(0);
+        }
+        let window_ms = u64::from(self.history_days).saturating_mul(86_400_000);
+        Some(self.boot_timestamp_ms.saturating_sub(window_ms))
+    }
+
+    /// Returns `true` when an offline non-owner message is recent enough (< 12h) to still
+    /// expect an answer rather than being treated as history.
+    #[must_use]
+    fn is_recent_offline_customer(&self, msg_timestamp_ms: u64, is_from_me: bool) -> bool {
+        if is_from_me {
+            return false;
+        }
+        let threshold = self
+            .boot_timestamp_ms
+            .saturating_sub(OFFLINE_HISTORY_THRESHOLD_MS);
+        msg_timestamp_ms >= threshold
+    }
+
     /// Translates an [`InboundMessage`] to [`PerceptEmitParams`], returning `None` when the
-    /// message must be dropped (pre-boot history, self-echo, or empty unsupported control).
+    /// message must be dropped (self-echo, history outside limits, or unsupported control).
     pub fn translate_inbound(
         &mut self,
         inbound: &InboundMessage,
@@ -332,35 +496,482 @@ impl InboundTranslator {
     ) -> Option<InboundAction> {
         let ts_ms_i64 = inbound.info.timestamp.timestamp_millis();
         let msg_timestamp_ms = u64::try_from(ts_ms_i64).unwrap_or(0);
+        let is_from_me = inbound.info.source.is_from_me;
+        let is_history = if self.is_pre_boot(msg_timestamp_ms) {
+            !self.is_recent_offline_customer(msg_timestamp_ms, is_from_me)
+        } else {
+            false
+        };
+        if is_history {
+            let oldest_allowed = self.history_cutoff_ms()?;
+            if msg_timestamp_ms < oldest_allowed {
+                return None;
+            }
+        }
+        self.translate_message_inner(
+            inbound,
+            msg_timestamp_ms,
+            is_history,
+            transport,
+            echo_registry,
+            pending_approvals,
+            blob_stager,
+            idempotency_key,
+        )
+    }
 
-        if self.is_pre_boot(msg_timestamp_ms) {
-            return None;
+    /// Translates a [`LazyHistorySync`] chunk into history percepts ordered oldest-first per chat,
+    /// recording emitted IDs immediately in `emitted_log`. Never downloads media for history.
+    pub fn translate_history_sync(
+        &mut self,
+        sync: &LazyHistorySync,
+        transport: &mut dyn WhatsAppTransport,
+        echo_registry: &EchoRegistry,
+        emitted_log: &mut EmittedLog,
+        blob_stager: &mut dyn BlobStager,
+        key_prefix: &str,
+    ) -> Vec<PerceptEmitParams> {
+        let batch = self.translate_history_sync_batch(
+            sync,
+            transport,
+            echo_registry,
+            emitted_log,
+            blob_stager,
+            key_prefix,
+        );
+        batch
+            .percepts
+            .into_iter()
+            .map(|(chat_key, msg_id, percept)| {
+                emitted_log.record(&chat_key, &msg_id);
+                percept
+            })
+            .collect()
+    }
+
+    /// Translates a [`LazyHistorySync`] chunk without mutating `emitted_log`, so callers can
+    /// emit one percept at a time and record each ID only after the Gateway acknowledges it.
+    pub fn translate_history_sync_batch(
+        &mut self,
+        sync: &LazyHistorySync,
+        transport: &mut dyn WhatsAppTransport,
+        echo_registry: &EchoRegistry,
+        emitted_log: &EmittedLog,
+        blob_stager: &mut dyn BlobStager,
+        key_prefix: &str,
+    ) -> HistorySyncBatch {
+        if sync.sync_type() == wa::history_sync::HistorySyncType::InitialStatusV3 as i32 {
+            return HistorySyncBatch::default();
         }
-        if inbound.info.source.is_from_me {
-            return None;
+        let Some(oldest_allowed) = self.history_cutoff_ms() else {
+            return HistorySyncBatch::default();
+        };
+
+        struct PendingConv {
+            chat_jid: Jid,
+            messages: Vec<(u64, u64, wa::WebMessageInfo)>,
         }
+
+        let mut stream = sync.stream();
+        let mut conv = wa::Conversation::default();
+        let mut pending_convs: Vec<PendingConv> = Vec::new();
+
+        while stream.next_conversation_into(&mut conv).unwrap_or(false) {
+            if conv.id.is_empty() {
+                continue;
+            }
+            let Ok(parsed_chat) = conv.id.parse::<Jid>() else {
+                continue;
+            };
+            let chat_jid = parsed_chat.to_non_ad();
+            if is_status_broadcast(&chat_jid) {
+                continue;
+            }
+            let title = conv
+                .name
+                .as_deref()
+                .or(conv.display_name.as_deref())
+                .filter(|s| !s.is_empty());
+            if let Some(title) = title {
+                if chat_jid.is_newsletter() {
+                    self.set_channel_title(&chat_jid, title);
+                } else if chat_jid.is_group() {
+                    self.set_group_title(&chat_jid, title);
+                } else {
+                    self.set_pushname(&bare_jid_string(&chat_jid), title);
+                }
+            }
+            if !chat_jid.is_group()
+                && !chat_jid.is_newsletter()
+                && let Some(pn_jid) = conv.pn_jid.as_deref().and_then(|s| s.parse::<Jid>().ok())
+                && let Some(title) = title
+            {
+                self.set_pushname(&bare_jid_string(&pn_jid.to_non_ad()), title);
+            }
+
+            let mut entries: Vec<(u64, u64, wa::WebMessageInfo)> = Vec::new();
+            for hmsg in conv.messages.drain(..) {
+                let Some(wmi) = hmsg.message.into_option() else {
+                    continue;
+                };
+                let ts_ms = wmi.message_timestamp.unwrap_or(0).saturating_mul(1_000);
+                if ts_ms == 0 || ts_ms < oldest_allowed {
+                    continue;
+                }
+                let order_id = hmsg.msg_order_id.unwrap_or(0);
+                entries.push((ts_ms, order_id, wmi));
+            }
+            if entries.is_empty() {
+                continue;
+            }
+            // Oldest first; no count cap.
+            entries.sort_by(|a, b| {
+                a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| {
+                    let aid =
+                        a.2.key
+                            .as_option()
+                            .and_then(|k| k.id.as_deref())
+                            .unwrap_or("");
+                    let bid =
+                        b.2.key
+                            .as_option()
+                            .and_then(|k| k.id.as_deref())
+                            .unwrap_or("");
+                    aid.cmp(bid)
+                })
+            });
+            pending_convs.push(PendingConv {
+                chat_jid,
+                messages: entries,
+            });
+        }
+
+        if let Ok(remainder) = stream.remainder() {
+            for p in remainder.pushnames {
+                if let (Some(id), Some(name)) = (p.id.as_deref(), p.pushname.as_deref()) {
+                    if let Ok(jid) = id.parse::<Jid>() {
+                        self.set_pushname(&bare_jid_string(&jid.to_non_ad()), name);
+                    } else {
+                        self.set_pushname(id, name);
+                    }
+                }
+            }
+        }
+
+        let empty_approvals = PendingApprovalPromptMap::new(0);
+        let mut out = HistorySyncBatch::default();
+        let mut seq: u64 = 0;
+
+        for pc in pending_convs {
+            let chat_key = bare_jid_string(&pc.chat_jid);
+            if let Some((oldest_ts, _, oldest_wmi)) = pc.messages.first()
+                && let Some(key) = oldest_wmi.key.as_option()
+                && let Some(id) = key.id.as_deref().filter(|s| !s.is_empty())
+            {
+                out.oldest_per_chat.push(OldestChatMessage {
+                    chat_jid: pc.chat_jid.clone(),
+                    msg_id: id.to_owned(),
+                    from_me: key.from_me.unwrap_or(false),
+                    timestamp_ms: i64::try_from(*oldest_ts).unwrap_or(i64::MAX),
+                });
+            }
+            let is_group = pc.chat_jid.is_group();
+            let is_channel = pc.chat_jid.is_newsletter();
+            for (ts_ms, _, wmi) in pc.messages {
+                let Some(key) = wmi.key.as_option() else {
+                    continue;
+                };
+                let Some(msg_id) = key.id.as_deref().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let Some(msg) = wmi.message.as_option() else {
+                    continue;
+                };
+                if !emitted_log.contains(&chat_key, msg_id) {
+                    let is_from_me = key.from_me.unwrap_or(false);
+                    let sender_jid = if is_from_me {
+                        transport.own_jid().unwrap_or_else(|| pc.chat_jid.clone())
+                    } else if is_channel {
+                        pc.chat_jid.clone()
+                    } else if is_group {
+                        wmi.participant
+                            .as_deref()
+                            .or(key.participant.as_deref())
+                            .and_then(|s| s.parse::<Jid>().ok())
+                            .map(|j| j.to_non_ad())
+                            .unwrap_or_else(|| pc.chat_jid.clone())
+                    } else {
+                        pc.chat_jid.clone()
+                    };
+                    let push_name = wmi
+                        .push_name
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| wmi.verified_biz_name.as_deref().filter(|s| !s.is_empty()))
+                        .or_else(|| self.lookup_pushname(&sender_jid))
+                        .unwrap_or("")
+                        .to_owned();
+                    let mut info = MessageInfo {
+                        id: msg_id.to_owned(),
+                        push_name,
+                        is_offline: true,
+                        ..Default::default()
+                    };
+                    info.source = MessageSource {
+                        chat: pc.chat_jid.clone(),
+                        sender: sender_jid,
+                        is_from_me,
+                        is_group,
+                        ..Default::default()
+                    };
+                    if let Some(at) = whatsapp_rust::chrono::DateTime::from_timestamp_millis(
+                        i64::try_from(ts_ms).unwrap_or(i64::MAX),
+                    ) {
+                        info.timestamp = at;
+                    }
+                    let inbound = InboundMessage::builder()
+                        .message(Arc::new(msg.clone()))
+                        .info(Arc::new(info))
+                        .build();
+                    seq = seq.saturating_add(1);
+                    let idemp = format!("{key_prefix}-{seq}");
+                    if let Some(InboundAction::PerceptEmit(percept)) = self.translate_message_inner(
+                        &inbound,
+                        ts_ms,
+                        true,
+                        transport,
+                        echo_registry,
+                        &empty_approvals,
+                        blob_stager,
+                        idemp,
+                    ) {
+                        out.percepts
+                            .push((chat_key.clone(), msg_id.to_owned(), *percept));
+                    }
+                }
+
+                // Emit reactions attached to historical messages as separate reaction percepts.
+                for reaction in &wmi.reactions {
+                    let Some(rkey) = reaction.key.as_option() else {
+                        continue;
+                    };
+                    let emoji = reaction.text.as_deref().unwrap_or("");
+                    let r_from_me = rkey.from_me.unwrap_or(false);
+                    let r_sender = if r_from_me {
+                        transport.own_jid().unwrap_or_else(|| pc.chat_jid.clone())
+                    } else {
+                        rkey.participant
+                            .as_deref()
+                            .and_then(|s| s.parse::<Jid>().ok())
+                            .map(|j| j.to_non_ad())
+                            .unwrap_or_else(|| pc.chat_jid.clone())
+                    };
+                    let r_id = rkey.id.as_deref().filter(|s| !s.is_empty()).map_or_else(
+                        || format!("{msg_id}:react:{}", bare_jid_string(&r_sender)),
+                        ToOwned::to_owned,
+                    );
+                    if emitted_log.contains(&chat_key, &r_id) {
+                        continue;
+                    }
+                    let r_ts_ms = reaction
+                        .sender_timestamp_ms
+                        .and_then(|t| u64::try_from(t).ok())
+                        .unwrap_or(ts_ms);
+                    let react_msg = wa::Message {
+                        reaction_message: Some(wa::message::ReactionMessage {
+                            key: Some(wa::MessageKey {
+                                remote_jid: Some(chat_key.clone()),
+                                from_me: Some(key.from_me.unwrap_or(false)),
+                                id: Some(msg_id.to_owned()),
+                                participant: key.participant.clone(),
+                            })
+                            .into(),
+                            text: Some(emoji.to_owned()),
+                            sender_timestamp_ms: Some(i64::try_from(r_ts_ms).unwrap_or(0)),
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    };
+                    let push_name = self.lookup_pushname(&r_sender).unwrap_or("").to_owned();
+                    let mut info = MessageInfo {
+                        id: r_id.clone(),
+                        push_name,
+                        is_offline: true,
+                        ..Default::default()
+                    };
+                    info.source = MessageSource {
+                        chat: pc.chat_jid.clone(),
+                        sender: r_sender,
+                        is_from_me: r_from_me,
+                        is_group,
+                        ..Default::default()
+                    };
+                    let inbound = InboundMessage::builder()
+                        .message(Arc::new(react_msg))
+                        .info(Arc::new(info))
+                        .build();
+                    seq = seq.saturating_add(1);
+                    let idemp = format!("{key_prefix}-{seq}");
+                    if let Some(InboundAction::PerceptEmit(percept)) = self.translate_message_inner(
+                        &inbound,
+                        r_ts_ms,
+                        true,
+                        transport,
+                        echo_registry,
+                        &empty_approvals,
+                        blob_stager,
+                        idemp,
+                    ) {
+                        out.percepts.push((chat_key.clone(), r_id, *percept));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Translates channel (newsletter) messages into read-only `wa:channel:<jid>` percepts,
+    /// ordered oldest-first, honoring `history`, `history_days`, and `emitted_log`.
+    pub fn translate_channel_messages(
+        &mut self,
+        mut messages: Vec<ChannelMessage>,
+        transport: &mut dyn WhatsAppTransport,
+        echo_registry: &EchoRegistry,
+        emitted_log: &mut EmittedLog,
+        blob_stager: &mut dyn BlobStager,
+        key_prefix: &str,
+    ) -> Vec<PerceptEmitParams> {
+        let items = self.translate_channel_messages_batch(
+            &mut messages,
+            transport,
+            echo_registry,
+            emitted_log,
+            blob_stager,
+            key_prefix,
+        );
+        items
+            .into_iter()
+            .map(|(chat_key, msg_id, percept)| {
+                emitted_log.record(&chat_key, &msg_id);
+                percept
+            })
+            .collect()
+    }
+
+    /// Translates channel messages without mutating `emitted_log`, returning `(chat_key, msg_id, percept)`.
+    pub fn translate_channel_messages_batch(
+        &mut self,
+        messages: &mut [ChannelMessage],
+        transport: &mut dyn WhatsAppTransport,
+        echo_registry: &EchoRegistry,
+        emitted_log: &EmittedLog,
+        blob_stager: &mut dyn BlobStager,
+        key_prefix: &str,
+    ) -> Vec<(String, String, PerceptEmitParams)> {
+        let oldest_allowed = self.history_cutoff_ms();
+        messages.sort_by_key(|m| (m.timestamp_ms, m.server_id));
+        let empty_approvals = PendingApprovalPromptMap::new(0);
+        let mut out = Vec::new();
+        for (idx, cm) in messages.iter().enumerate() {
+            let chat_key = bare_jid_string(&cm.channel_jid);
+            if emitted_log.contains(&chat_key, &cm.message_id) {
+                continue;
+            }
+            let is_history = self.is_pre_boot(cm.timestamp_ms);
+            if is_history {
+                let Some(cutoff) = oldest_allowed else {
+                    continue;
+                };
+                if cm.timestamp_ms < cutoff {
+                    continue;
+                }
+            }
+            let mut info = MessageInfo {
+                id: cm.message_id.clone(),
+                push_name: String::new(),
+                is_offline: is_history,
+                ..Default::default()
+            };
+            info.source = MessageSource {
+                chat: cm.channel_jid.clone(),
+                sender: cm.channel_jid.clone(),
+                is_from_me: cm.is_sender,
+                is_group: false,
+                ..Default::default()
+            };
+            if let Some(at) = whatsapp_rust::chrono::DateTime::from_timestamp_millis(
+                i64::try_from(cm.timestamp_ms).unwrap_or(i64::MAX),
+            ) {
+                info.timestamp = at;
+            }
+            let inbound = InboundMessage::builder()
+                .message(Arc::new(cm.message.clone()))
+                .info(Arc::new(info))
+                .build();
+            let idemp = format!("{key_prefix}-{}", idx + 1);
+            if let Some(InboundAction::PerceptEmit(percept)) = self.translate_message_inner(
+                &inbound,
+                cm.timestamp_ms,
+                is_history,
+                transport,
+                echo_registry,
+                &empty_approvals,
+                blob_stager,
+                idemp,
+            ) {
+                out.push((chat_key, cm.message_id.clone(), *percept));
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn translate_message_inner(
+        &mut self,
+        inbound: &InboundMessage,
+        msg_timestamp_ms: u64,
+        is_history: bool,
+        transport: &mut dyn WhatsAppTransport,
+        echo_registry: &EchoRegistry,
+        pending_approvals: &PendingApprovalPromptMap,
+        blob_stager: &mut dyn BlobStager,
+        idempotency_key: impl Into<String>,
+    ) -> Option<InboundAction> {
         if echo_registry.is_self_echo(&inbound.info.id) {
+            return None;
+        }
+        if is_status_broadcast(&inbound.info.source.chat) {
             return None;
         }
 
         let source = &inbound.info.source;
-        let is_group = source.is_group || source.chat.is_group();
+        let is_from_me = source.is_from_me;
+        let is_channel = source.chat.is_newsletter();
+        let is_group = !is_channel && (source.is_group || source.chat.is_group());
         let sender_jid = &self.stable_jid(&source.sender, source.sender_alt.as_ref(), transport);
         // A DM chat addressed by the sender's own LID shares that LID's alternate JID.
-        let chat_alt = if !is_group && source.chat.user == source.sender.user {
+        let chat_alt = if !is_group && !is_channel && source.chat.user == source.sender.user {
             source.sender_alt.as_ref()
         } else {
             None
         };
-        let chat_jid = &if is_group {
+        let chat_jid = &if is_group || is_channel {
             source.chat.clone()
         } else {
             self.stable_jid(&source.chat, chat_alt, transport)
         };
         let base = inbound.message.get_base_message();
 
-        if let Some(react) = base.reaction_message.as_option()
-            && let Some(emoji) = react.text.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        if !is_history
+            && !is_from_me
+            && !is_channel
+            && let Some(react) = base.reaction_message.as_option()
+            && let Some(emoji) = react
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             && let Some(target_id) = react.key.as_option().and_then(|k| k.id.as_deref())
             && let Some(binding) = pending_approvals.get(target_id)
         {
@@ -372,27 +983,38 @@ impl InboundTranslator {
                 None
             };
             if let Some(approved) = approved {
-                return Some(InboundAction::ApprovalResolve(ApprovalResolveParams {
-                    headers: Waist2Headers::new(idempotency_key),
-                    action_id: ActionId::new(binding.action_id.clone()),
-                    h_act: HAct::new(binding.h_act.clone()),
-                    state_epoch: binding.state_epoch,
-                    approved,
-                    resolver: jid_to_actor(sender_jid),
-                    resolved_at_ms: Time::from_millis(msg_timestamp_ms),
-                    signature: None,
-                    out_of_band_channel: false,
-                }));
+                return Some(InboundAction::ApprovalResolve(Box::new(
+                    ApprovalResolveParams {
+                        headers: Waist2Headers::new(idempotency_key),
+                        action_id: ActionId::new(binding.action_id.clone()),
+                        h_act: HAct::new(binding.h_act.clone()),
+                        state_epoch: binding.state_epoch,
+                        approved,
+                        resolver: jid_to_actor(sender_jid),
+                        resolved_at_ms: Time::from_millis(msg_timestamp_ms),
+                        signature: None,
+                        out_of_band_channel: false,
+                        reason: None,
+                    },
+                )));
             }
         }
 
         let place = jid_to_place(chat_jid);
-        let actor = jid_to_actor(sender_jid);
+        let own_actor = transport
+            .own_jid()
+            .map(|own| jid_to_actor(&own.to_non_ad()));
+        let actor = if is_from_me {
+            own_actor
+                .clone()
+                .unwrap_or_else(|| jid_to_actor(sender_jid))
+        } else {
+            jid_to_actor(sender_jid)
+        };
 
         // The agent itself is always the audience member `soul`, never this bot's own WhatsApp
         // account: the same agent speaks on every adapter, so audiences of the same person's
         // chats on different adapters stay comparable under `VisibleScope`.
-        let own_actor = transport.own_jid().map(|own| jid_to_actor(&own.to_non_ad()));
         let audience = if is_group {
             let resolved = self.group_audience.resolve(chat_jid, &actor, transport);
             let mut set: BTreeSet<ActorId> = resolved
@@ -402,9 +1024,19 @@ impl InboundTranslator {
                 .collect();
             set.insert(ActorId::new("soul"));
             Audience::new(set)
-        } else {
+        } else if is_channel {
             let mut set = BTreeSet::new();
-            set.insert(actor.clone());
+            set.insert(jid_to_actor(chat_jid));
+            set.insert(ActorId::new("soul"));
+            Audience::new(set)
+        } else {
+            let peer_actor = if is_from_me {
+                jid_to_actor(chat_jid)
+            } else {
+                actor.clone()
+            };
+            let mut set = BTreeSet::new();
+            set.insert(peer_actor);
             set.insert(ActorId::new("soul"));
             Audience::new(set)
         };
@@ -439,11 +1071,64 @@ impl InboundTranslator {
         }
 
         let mut attachments = Vec::new();
-        let (payload_json, named_jids, reply_to_pid) =
-            self.extract_payload(inbound, base, &place, transport, blob_stager, &mut attachments)?;
+        let (mut payload_json, named_jids, reply_to_pid) = self.extract_payload(
+            inbound,
+            base,
+            &place,
+            is_history,
+            transport,
+            blob_stager,
+            &mut attachments,
+        )?;
 
+        payload_json["chat_kind"] = json!(chat_kind_for_jid(chat_jid));
+        if is_history {
+            payload_json["history"] = json!(true);
+        }
+        if is_from_me {
+            payload_json["from_me"] = json!(true);
+        }
+        if self.read_only || self.only_admins_write(chat_jid) {
+            payload_json["listen_only"] = json!(true);
+        }
+
+        // People are known by the names they gave themselves, and groups/channels by theirs.
+        let sender_name = if !inbound.info.push_name.is_empty() {
+            Some(inbound.info.push_name.as_str())
+        } else {
+            self.lookup_pushname(sender_jid)
+        };
+        if let Some(name) = sender_name
+            && !name.is_empty()
+        {
+            payload_json["sender_name"] = json!(name);
+        }
+        // An account without a known number has an id of WhatsApp's own instead.
+        if let Some(number) = bare_jid_string(sender_jid).strip_suffix("@s.whatsapp.net") {
+            payload_json["sender_phone"] = json!(format!("+{number}"));
+        }
+        if is_group {
+            let bare_group = bare_jid_string(chat_jid);
+            let title = self
+                .group_titles
+                .entry(bare_group.clone())
+                .or_insert_with(|| transport.group_title(chat_jid));
+            if let Some(title) = title {
+                payload_json["chat_title"] = json!(title);
+            }
+            if let Some((true, _)) = self.group_announcements.get(&bare_group) {
+                payload_json["announcement"] = json!(true);
+            }
+        } else if is_channel {
+            let title = self
+                .channel_titles
+                .entry(bare_jid_string(chat_jid))
+                .or_insert_with(|| transport.channel_title(chat_jid));
+            if let Some(title) = title {
+                payload_json["chat_title"] = json!(title);
+            }
+        }
         let payload_bytes = serde_json::to_vec(&payload_json).ok()?;
-        let length = payload_bytes.len() as u64;
 
         let named: Vec<ActorId> = named_jids
             .into_iter()
@@ -468,46 +1153,75 @@ impl InboundTranslator {
             let own_actor = jid_to_actor(&own);
             named.iter().any(|n| n == &own_actor)
         });
-        let addressees = if !is_group || reply_to_own || mentions_own {
-            vec![ActorId::new("soul")]
-        } else {
-            Vec::new()
-        };
+        let read_only_announcement = is_group && self.only_admins_write(chat_jid);
+        let addressees =
+            if self.read_only || is_history || is_from_me || is_channel || read_only_announcement {
+                Vec::new()
+            } else if !is_group || reply_to_own || mentions_own {
+                vec![ActorId::new("soul")]
+            } else {
+                Vec::new()
+            };
 
         Some(InboundAction::PerceptEmit(Box::new(PerceptEmitParams {
-            headers: Waist2Headers::new(idempotency_key),
-            actor: actor.clone(),
-            origin_actor: Some(OriginActor::new(actor)),
-            place: place.clone(),
-            audience: Some(audience),
-            timestamp_ms: Time::from_millis(msg_timestamp_ms),
-            payload: OpaquePayload::from_bytes(payload_bytes),
-            taint: Taint::Untrusted,
             addressees,
             named,
-            orient: Vec::new(),
-            reply_to: None,
             correlation_id,
-            channel: Some(ChannelId::new(place.as_str())),
-            delta_obs: None,
-            channel_prediction: None,
-            length: Some(length),
-            negative_flag: None,
-            repair: None,
-            continued_attention: None,
-            f_modal: None,
-            embeddings: Vec::new(),
             attachments,
-            dialogue_act_gap: None,
-            peer_expertise_margin: None,
+            ..percept_of(
+                idempotency_key,
+                actor,
+                place,
+                audience,
+                msg_timestamp_ms,
+                payload_bytes,
+            )
         })))
     }
 
+    /// Tells the harness of a group before anybody writes there, so that the owner can speak of it
+    /// by its name. It goes where old messages go: nobody is asked to answer.
+    pub fn group_known(
+        &mut self,
+        group: &GroupSummary,
+        transport: &mut dyn WhatsAppTransport,
+    ) -> Option<(String, String, PerceptEmitParams)> {
+        const KNOWN: &str = "known";
+        let own = transport
+            .own_jid()
+            .map(|own| jid_to_actor(&own.to_non_ad()));
+        let members = group.participants.iter().map(jid_to_actor);
+        let mut audience: BTreeSet<ActorId> = members.filter(|m| Some(m) != own.as_ref()).collect();
+        audience.insert(ActorId::new("soul"));
+        let mut payload = json!({
+            "type": "chat",
+            "chat_kind": "group",
+            "chat_title": group.title,
+            "text": "",
+            "history": true,
+        });
+        if self.read_only || self.only_admins_write(&group.jid) {
+            payload["listen_only"] = json!(true);
+        }
+        let chat = bare_jid_string(&group.jid);
+        let percept = percept_of(
+            format!("wa-group-{chat}"),
+            jid_to_actor(&group.jid),
+            jid_to_place(&group.jid),
+            Audience::new(audience),
+            group.made_at_ms,
+            serde_json::to_vec(&payload).ok()?,
+        );
+        Some((chat, KNOWN.to_owned(), percept))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn extract_payload(
         &self,
         inbound: &InboundMessage,
         base: &wa::Message,
         place_str: &monoharness_body_sdk::PlaceId,
+        skip_media_download: bool,
         transport: &mut dyn WhatsAppTransport,
         blob_stager: &mut dyn BlobStager,
         attachments: &mut Vec<AttachmentHandle>,
@@ -561,12 +1275,13 @@ impl InboundTranslator {
 
         if let Some(img) = base.image_message.as_option() {
             let ctx = img.context_info.as_option();
-            let (reply_to, _, mentions) = extract_context_fields(ctx);
+            let (reply_to, quoted_text, mentions) = extract_context_fields(ctx);
             let media_meta = stage_or_inline_media(
                 inbound.message.as_ref(),
                 ModalitySlot::Image,
                 img.mimetype.as_deref(),
                 place_str.as_str(),
+                skip_media_download,
                 transport,
                 blob_stager,
                 attachments,
@@ -581,6 +1296,7 @@ impl InboundTranslator {
                     "file_length": img.file_length,
                     "media": media_meta,
                     "reply_to_message_id": reply_to,
+                    "quoted_text": quoted_text,
                 }),
                 mentions,
                 reply_to,
@@ -589,12 +1305,14 @@ impl InboundTranslator {
 
         if let Some(vid) = base.video_message.as_option() {
             let ctx = vid.context_info.as_option();
-            let (reply_to, _, mentions) = extract_context_fields(ctx);
+            let (reply_to, quoted_text, mentions) = extract_context_fields(ctx);
+            let is_gif = vid.gif_playback.unwrap_or(false);
             let media_meta = stage_or_inline_media(
                 inbound.message.as_ref(),
                 ModalitySlot::Video,
                 vid.mimetype.as_deref(),
                 place_str.as_str(),
+                skip_media_download,
                 transport,
                 blob_stager,
                 attachments,
@@ -602,7 +1320,7 @@ impl InboundTranslator {
             return Some((
                 json!({
                     "type": "media",
-                    "kind": "video",
+                    "kind": if is_gif { "gif" } else { "video" },
                     "message_id": msg_id,
                     "caption": vid.caption,
                     "mime_type": vid.mimetype,
@@ -611,6 +1329,7 @@ impl InboundTranslator {
                     "file_length": vid.file_length,
                     "media": media_meta,
                     "reply_to_message_id": reply_to,
+                    "quoted_text": quoted_text,
                 }),
                 mentions,
                 reply_to,
@@ -619,12 +1338,13 @@ impl InboundTranslator {
 
         if let Some(doc) = base.document_message.as_option() {
             let ctx = doc.context_info.as_option();
-            let (reply_to, _, mentions) = extract_context_fields(ctx);
+            let (reply_to, quoted_text, mentions) = extract_context_fields(ctx);
             let media_meta = stage_or_inline_media(
                 inbound.message.as_ref(),
                 ModalitySlot::SensorBlob,
                 doc.mimetype.as_deref(),
                 place_str.as_str(),
+                skip_media_download,
                 transport,
                 blob_stager,
                 attachments,
@@ -641,6 +1361,7 @@ impl InboundTranslator {
                     "file_length": doc.file_length,
                     "media": media_meta,
                     "reply_to_message_id": reply_to,
+                    "quoted_text": quoted_text,
                 }),
                 mentions,
                 reply_to,
@@ -649,13 +1370,14 @@ impl InboundTranslator {
 
         if let Some(aud) = base.audio_message.as_option() {
             let ctx = aud.context_info.as_option();
-            let (reply_to, _, mentions) = extract_context_fields(ctx);
+            let (reply_to, quoted_text, mentions) = extract_context_fields(ctx);
             let ptt = aud.ptt.unwrap_or(false);
             let media_meta = stage_or_inline_media(
                 inbound.message.as_ref(),
                 ModalitySlot::AudioVoice,
                 aud.mimetype.as_deref(),
                 place_str.as_str(),
+                skip_media_download,
                 transport,
                 blob_stager,
                 attachments,
@@ -671,6 +1393,7 @@ impl InboundTranslator {
                     "file_length": aud.file_length,
                     "media": media_meta,
                     "reply_to_message_id": reply_to,
+                    "quoted_text": quoted_text,
                 }),
                 mentions,
                 reply_to,
@@ -679,12 +1402,13 @@ impl InboundTranslator {
 
         if let Some(stk) = base.sticker_message.as_option() {
             let ctx = stk.context_info.as_option();
-            let (reply_to, _, mentions) = extract_context_fields(ctx);
+            let (reply_to, quoted_text, mentions) = extract_context_fields(ctx);
             let media_meta = stage_or_inline_media(
                 inbound.message.as_ref(),
                 ModalitySlot::Image,
                 stk.mimetype.as_deref(),
                 place_str.as_str(),
+                skip_media_download,
                 transport,
                 blob_stager,
                 attachments,
@@ -698,6 +1422,7 @@ impl InboundTranslator {
                     "file_length": stk.file_length,
                     "media": media_meta,
                     "reply_to_message_id": reply_to,
+                    "quoted_text": quoted_text,
                 }),
                 mentions,
                 reply_to,
@@ -763,11 +1488,13 @@ impl InboundTranslator {
         }
 
         if let Some(contact) = base.contact_message.as_option() {
+            let phone = extract_vcard_phone(contact.vcard.as_deref());
             return Some((
                 json!({
                     "type": "contact",
                     "message_id": msg_id,
                     "display_name": contact.display_name,
+                    "phone": phone,
                     "vcard": contact.vcard,
                 }),
                 Vec::new(),
@@ -880,15 +1607,37 @@ fn extract_context_fields(
     (reply_to, quoted_text, mentions)
 }
 
+fn extract_vcard_phone(vcard: Option<&str>) -> Option<String> {
+    let vcard = vcard?;
+    for line in vcard.lines() {
+        let trimmed = line.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("TEL")
+            && let Some((_, value)) = trimmed.split_once(':')
+        {
+            let phone = value.trim();
+            if !phone.is_empty() {
+                return Some(phone.to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn stage_or_inline_media(
     msg: &wa::Message,
     modality_slot: ModalitySlot,
     content_type: Option<&str>,
     scope_id: &str,
+    skip_media_download: bool,
     transport: &mut dyn WhatsAppTransport,
     blob_stager: &mut dyn BlobStager,
     attachments: &mut Vec<AttachmentHandle>,
 ) -> Value {
+    if skip_media_download {
+        return json!({ "custody": "metadata_only" });
+    }
     let Ok(Some(bytes)) = transport.download_media(msg) else {
         return json!({ "custody": "metadata_only" });
     };
@@ -903,6 +1652,7 @@ fn stage_or_inline_media(
                     byte_len,
                     expires_at_ms: put.expires_at_ms,
                     embed_model_ver: "raw-media-v1".to_owned(),
+                    filename: None,
                 });
                 json!({
                     "custody": "blob_ref",

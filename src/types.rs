@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 
 use monoharness_body_kit::capability_schema_hash;
 use monoharness_body_sdk::{
-    ActorId, BodyId, CapabilityDescriptor, CapabilityFlags, CapabilityId, PlaceId, sort_capabilities,
+    ActorId, BodyId, CapabilityDescriptor, CapabilityFlags, CapabilityId, PlaceId,
+    sort_capabilities,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -53,16 +54,37 @@ pub fn bare_jid_string(jid: &Jid) -> String {
 }
 
 /// Converts a WhatsApp chat [`Jid`] into a normalized Waist-2 [`PlaceId`]:
+/// - Channel / newsletter (`@newsletter`): `wa:channel:<bare_jid>` (read-only)
 /// - Group (`@g.us`): `wa:group:<bare_jid>`
 /// - DM: `wa:dm:<bare_jid>`
 #[must_use]
 pub fn jid_to_place(jid: &Jid) -> PlaceId {
     let bare = bare_jid_string(jid);
-    if jid.is_group() {
+    if jid.is_newsletter() {
+        PlaceId::new(format!("wa:channel:{bare}"))
+    } else if jid.is_group() {
         PlaceId::new(format!("wa:group:{bare}"))
     } else {
         PlaceId::new(format!("wa:dm:{bare}"))
     }
+}
+
+/// Returns the contract `chat_kind` label (`"dm"`, `"group"`, or `"channel"`) for `jid`.
+#[must_use]
+pub fn chat_kind_for_jid(jid: &Jid) -> &'static str {
+    if jid.is_newsletter() {
+        "channel"
+    } else if jid.is_group() {
+        "group"
+    } else {
+        "dm"
+    }
+}
+
+/// Returns `true` when `jid` is WhatsApp's status/stories broadcast feed (never emitted).
+#[must_use]
+pub fn is_status_broadcast(jid: &Jid) -> bool {
+    bare_jid_string(jid).eq_ignore_ascii_case("status@broadcast")
 }
 
 /// Converts a WhatsApp sender [`Jid`] into a normalized Waist-2 [`ActorId`] (`wa:user:<bare_jid>`).
@@ -161,14 +183,14 @@ pub fn build_whatsapp_capabilities(places: &[PlaceId]) -> Vec<CapabilityDescript
         identity_changing: false,
         irreversible: false,
         pin_static_core: true,
-        gateway_internal: false,
+        ..CapabilityFlags::default()
     };
     let gateway_internal_comm = CapabilityFlags {
         communicative: true,
         identity_changing: false,
         irreversible: false,
-        pin_static_core: false,
         gateway_internal: true,
+        ..CapabilityFlags::default()
     };
     let irreversible_comm = CapabilityFlags {
         communicative: true,
@@ -183,16 +205,28 @@ pub fn build_whatsapp_capabilities(places: &[PlaceId]) -> Vec<CapabilityDescript
         ..CapabilityFlags::default()
     };
 
+    let describe =
+        |id: CapabilityId, description: &str, flags, latency_ms, schema: serde_json::Value| {
+            // MonoHarness knows the shape of speech itself.
+            let parameters = (id.as_str() != CAP_CHAT_SPEAK).then(|| schema["input"].clone());
+            CapabilityDescriptor {
+                id,
+                description: description.to_owned(),
+                places: places.to_vec(),
+                flags,
+                typical_latency_ms: latency_ms,
+                capability_schema_hash: capability_schema_hash(&schema),
+                parameters,
+                sensed_effect: None,
+            }
+        };
     let mut caps = vec![
-        CapabilityDescriptor {
-            id: CapabilityId::new(CAP_APPROVAL_PROMPT),
-            description:
-                "Render a generic pending-approval prompt in WhatsApp with emoji reaction instructions"
-                    .to_owned(),
-            places: places.to_vec(),
-            flags: gateway_internal_comm,
-            typical_latency_ms: 150,
-            capability_schema_hash: capability_schema_hash(&json!({
+        describe(
+            CapabilityId::new(CAP_APPROVAL_PROMPT),
+            "Render a generic pending-approval prompt in WhatsApp with emoji reaction instructions",
+            gateway_internal_comm,
+            150,
+            json!({
                 "capability": CAP_APPROVAL_PROMPT,
                 "places": &place_names,
                 "input": {
@@ -217,18 +251,14 @@ pub fn build_whatsapp_capabilities(places: &[PlaceId]) -> Vec<CapabilityDescript
                         "deny_emojis": { "type": "array", "items": { "type": "string" } }
                     }
                 }
-            })),
-            sensed_effect: None,
-        },
-        CapabilityDescriptor {
-            id: CapabilityId::new(CAP_CHAT_SPEAK),
-            description:
-                "Send WhatsApp text message (or split-bubble chunks <= 4096 bytes) with optional quote-reply and @mentions. Payload: plain text or JSON {\"text\": string, \"reply_to_message_id\"?: string, \"mentions\"?: [string]}"
-                    .to_owned(),
-            places: places.to_vec(),
-            flags: communicative_pinned,
-            typical_latency_ms: 150,
-            capability_schema_hash: capability_schema_hash(&json!({
+            }),
+        ),
+        describe(
+            CapabilityId::new(CAP_CHAT_SPEAK),
+            "Send WhatsApp text message (or split-bubble chunks <= 4096 bytes) with optional quote-reply and @mentions. Payload: plain text or JSON {\"text\": string, \"reply_to_message_id\"?: string, \"mentions\"?: [string]}",
+            communicative_pinned,
+            150,
+            json!({
                 "capability": CAP_CHAT_SPEAK,
                 "places": &place_names,
                 "input": {
@@ -246,18 +276,14 @@ pub fn build_whatsapp_capabilities(places: &[PlaceId]) -> Vec<CapabilityDescript
                         }
                     ]
                 }
-            })),
-            sensed_effect: None,
-        },
-        CapabilityDescriptor {
-            id: CapabilityId::new(CAP_CHAT_REACT),
-            description:
-                "React to a WhatsApp message with an emoji (empty emoji removes reaction). Payload JSON: {\"message_id\": string, \"emoji\": string, \"from_me\"?: bool, \"participant\"?: string}"
-                    .to_owned(),
-            places: places.to_vec(),
-            flags: communicative,
-            typical_latency_ms: 120,
-            capability_schema_hash: capability_schema_hash(&json!({
+            }),
+        ),
+        describe(
+            CapabilityId::new(CAP_CHAT_REACT),
+            "React to a WhatsApp message with an emoji (empty emoji removes reaction). Payload JSON: {\"message_id\": string, \"emoji\": string, \"from_me\"?: bool, \"participant\"?: string}",
+            communicative,
+            120,
+            json!({
                 "capability": CAP_CHAT_REACT,
                 "places": &place_names,
                 "input": {
@@ -270,16 +296,14 @@ pub fn build_whatsapp_capabilities(places: &[PlaceId]) -> Vec<CapabilityDescript
                         "participant": { "type": "string" }
                     }
                 }
-            })),
-            sensed_effect: None,
-        },
-        CapabilityDescriptor {
-            id: CapabilityId::new(CAP_CHAT_TYPING),
-            description: "Send WhatsApp chatstate indicator. Payload JSON: {\"state\": \"composing\"|\"recording\"|\"paused\"}".to_owned(),
-            places: places.to_vec(),
-            flags: non_comm,
-            typical_latency_ms: 80,
-            capability_schema_hash: capability_schema_hash(&json!({
+            }),
+        ),
+        describe(
+            CapabilityId::new(CAP_CHAT_TYPING),
+            "Send WhatsApp chatstate indicator. Payload JSON: {\"state\": \"composing\"|\"recording\"|\"paused\"}",
+            non_comm,
+            80,
+            json!({
                 "capability": CAP_CHAT_TYPING,
                 "places": &place_names,
                 "input": {
@@ -289,18 +313,14 @@ pub fn build_whatsapp_capabilities(places: &[PlaceId]) -> Vec<CapabilityDescript
                         "state": { "type": "string", "enum": ["composing", "recording", "paused", "typing"] }
                     }
                 }
-            })),
-            sensed_effect: None,
-        },
-        CapabilityDescriptor {
-            id: CapabilityId::new(CAP_CHAT_SEND_MEDIA),
-            description:
-                "Upload and send WhatsApp media attachments. Payload JSON: {\"attachments\": [{\"kind\": \"image\"|\"video\"|\"document\"|\"audio\"|\"voice\", \"path\"|\"blob_ref\"|\"bytes_base64\": string, \"caption\"?: string}]}"
-                    .to_owned(),
-            places: places.to_vec(),
-            flags: communicative,
-            typical_latency_ms: 450,
-            capability_schema_hash: capability_schema_hash(&json!({
+            }),
+        ),
+        describe(
+            CapabilityId::new(CAP_CHAT_SEND_MEDIA),
+            "Upload and send WhatsApp media attachments. Payload JSON: {\"attachments\": [{\"kind\": \"image\"|\"video\"|\"document\"|\"audio\"|\"voice\", \"path\"|\"blob_ref\"|\"bytes_base64\": string, \"caption\"?: string}]}",
+            communicative,
+            450,
+            json!({
                 "capability": CAP_CHAT_SEND_MEDIA,
                 "places": &place_names,
                 "input": {
@@ -327,16 +347,14 @@ pub fn build_whatsapp_capabilities(places: &[PlaceId]) -> Vec<CapabilityDescript
                         }
                     }
                 }
-            })),
-            sensed_effect: None,
-        },
-        CapabilityDescriptor {
-            id: CapabilityId::new(CAP_CHAT_SEND_STICKER),
-            description: "Upload and send a native WebP WhatsApp sticker".to_owned(),
-            places: places.to_vec(),
-            flags: communicative,
-            typical_latency_ms: 300,
-            capability_schema_hash: capability_schema_hash(&json!({
+            }),
+        ),
+        describe(
+            CapabilityId::new(CAP_CHAT_SEND_STICKER),
+            "Upload and send a native WebP WhatsApp sticker",
+            communicative,
+            300,
+            json!({
                 "capability": CAP_CHAT_SEND_STICKER,
                 "places": &place_names,
                 "input": {
@@ -349,16 +367,14 @@ pub fn build_whatsapp_capabilities(places: &[PlaceId]) -> Vec<CapabilityDescript
                         "is_animated": { "type": "boolean" }
                     }
                 }
-            })),
-            sensed_effect: None,
-        },
-        CapabilityDescriptor {
-            id: CapabilityId::new(CAP_CHAT_SEND_POLL),
-            description: "Create and send a native WhatsApp poll. Payload JSON: {\"question\": string, \"options\": [string], \"selectable_count\"?: int}".to_owned(),
-            places: places.to_vec(),
-            flags: communicative,
-            typical_latency_ms: 150,
-            capability_schema_hash: capability_schema_hash(&json!({
+            }),
+        ),
+        describe(
+            CapabilityId::new(CAP_CHAT_SEND_POLL),
+            "Create and send a native WhatsApp poll. Payload JSON: {\"question\": string, \"options\": [string], \"selectable_count\"?: int}",
+            communicative,
+            150,
+            json!({
                 "capability": CAP_CHAT_SEND_POLL,
                 "places": &place_names,
                 "input": {
@@ -370,16 +386,14 @@ pub fn build_whatsapp_capabilities(places: &[PlaceId]) -> Vec<CapabilityDescript
                         "selectable_count": { "type": "integer", "minimum": 1 }
                     }
                 }
-            })),
-            sensed_effect: None,
-        },
-        CapabilityDescriptor {
-            id: CapabilityId::new(CAP_CHAT_MARK_READ),
-            description: "Send WhatsApp blue-tick read receipts. Payload JSON: {\"message_ids\": [string], \"sender\"?: string}".to_owned(),
-            places: places.to_vec(),
-            flags: non_comm,
-            typical_latency_ms: 80,
-            capability_schema_hash: capability_schema_hash(&json!({
+            }),
+        ),
+        describe(
+            CapabilityId::new(CAP_CHAT_MARK_READ),
+            "Send WhatsApp blue-tick read receipts. Payload JSON: {\"message_ids\": [string], \"sender\"?: string}",
+            non_comm,
+            80,
+            json!({
                 "capability": CAP_CHAT_MARK_READ,
                 "places": &place_names,
                 "input": {
@@ -390,16 +404,14 @@ pub fn build_whatsapp_capabilities(places: &[PlaceId]) -> Vec<CapabilityDescript
                         "sender": { "type": "string" }
                     }
                 }
-            })),
-            sensed_effect: None,
-        },
-        CapabilityDescriptor {
-            id: CapabilityId::new(CAP_CHAT_EDIT),
-            description: "Edit a previously sent WhatsApp text message. Payload JSON: {\"message_id\": string, \"text\": string}".to_owned(),
-            places: places.to_vec(),
-            flags: communicative,
-            typical_latency_ms: 150,
-            capability_schema_hash: capability_schema_hash(&json!({
+            }),
+        ),
+        describe(
+            CapabilityId::new(CAP_CHAT_EDIT),
+            "Edit a previously sent WhatsApp text message. Payload JSON: {\"message_id\": string, \"text\": string}",
+            communicative,
+            150,
+            json!({
                 "capability": CAP_CHAT_EDIT,
                 "places": &place_names,
                 "input": {
@@ -410,16 +422,14 @@ pub fn build_whatsapp_capabilities(places: &[PlaceId]) -> Vec<CapabilityDescript
                         "text": { "type": "string" }
                     }
                 }
-            })),
-            sensed_effect: None,
-        },
-        CapabilityDescriptor {
-            id: CapabilityId::new(CAP_CHAT_DELETE),
-            description: "Revoke/delete a WhatsApp message for everyone. Payload JSON: {\"message_id\": string, \"sender\"?: string}".to_owned(),
-            places: places.to_vec(),
-            flags: irreversible_comm,
-            typical_latency_ms: 150,
-            capability_schema_hash: capability_schema_hash(&json!({
+            }),
+        ),
+        describe(
+            CapabilityId::new(CAP_CHAT_DELETE),
+            "Revoke/delete a WhatsApp message for everyone. Payload JSON: {\"message_id\": string, \"sender\"?: string}",
+            irreversible_comm,
+            150,
+            json!({
                 "capability": CAP_CHAT_DELETE,
                 "places": &place_names,
                 "input": {
@@ -430,9 +440,8 @@ pub fn build_whatsapp_capabilities(places: &[PlaceId]) -> Vec<CapabilityDescript
                         "sender": { "type": "string" }
                     }
                 }
-            })),
-            sensed_effect: None,
-        },
+            }),
+        ),
     ];
     sort_capabilities(&mut caps);
     caps
@@ -600,7 +609,10 @@ pub struct SendPollRequest {
     #[serde(alias = "name")]
     pub question: String,
     pub options: Vec<String>,
-    #[serde(default = "default_selectable_count", alias = "selectable_options_count")]
+    #[serde(
+        default = "default_selectable_count",
+        alias = "selectable_options_count"
+    )]
     pub selectable_count: u32,
 }
 

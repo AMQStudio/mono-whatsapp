@@ -12,6 +12,12 @@ use serde::{Deserialize, Serialize};
 pub const CONFIG_VERSION: u32 = 1;
 /// Default clock-skew grace window (in seconds) before boot timestamp.
 pub const DEFAULT_HISTORY_GRACE_SECS: u64 = 15;
+/// History sync is enabled by default.
+pub const DEFAULT_HISTORY_ENABLED: bool = true;
+/// Default number of days of WhatsApp history to emit (`0` = all delivered history).
+pub const DEFAULT_HISTORY_DAYS: u32 = 0;
+/// Offline non-owner messages newer than 12 hours still expect an answer.
+pub const OFFLINE_HISTORY_THRESHOLD_MS: u64 = 12 * 60 * 60 * 1_000;
 /// Environment variable injected by Gateway pointing to `<config_dir>/plugins/whatsapp.toml`.
 pub const ENV_PLUGIN_CONFIG: &str = "MONOHARNESS_PLUGIN_CONFIG";
 /// Environment variable injected by Gateway pointing to `<data_dir>/plugins/whatsapp`.
@@ -24,12 +30,21 @@ pub struct WhatsAppPluginConfig {
     pub version: u32,
     #[serde(default)]
     pub db_path: Option<String>,
+    /// Nothing leaves this number and nobody is answered; messages are only read.
+    #[serde(default)]
+    pub read_only: bool,
     #[serde(default = "default_auto_typing_on_speak")]
     pub auto_typing_on_speak: bool,
     #[serde(default = "default_auto_mark_read")]
     pub auto_mark_read: bool,
     #[serde(default = "default_history_grace_secs")]
     pub history_grace_secs: u64,
+    /// When `false`, WhatsApp history sync and offline history are switched off.
+    #[serde(default = "default_history_enabled")]
+    pub history: bool,
+    /// Number of days of history to keep (`0` = take everything WhatsApp delivers).
+    #[serde(default = "default_history_days")]
+    pub history_days: u32,
     #[serde(default = "default_approve_emojis")]
     pub approve_emojis: Vec<String>,
     #[serde(default = "default_deny_emojis")]
@@ -52,6 +67,14 @@ const fn default_history_grace_secs() -> u64 {
     DEFAULT_HISTORY_GRACE_SECS
 }
 
+const fn default_history_enabled() -> bool {
+    DEFAULT_HISTORY_ENABLED
+}
+
+const fn default_history_days() -> u32 {
+    DEFAULT_HISTORY_DAYS
+}
+
 fn default_approve_emojis() -> Vec<String> {
     vec!["👍".to_owned(), "✅".to_owned()]
 }
@@ -65,9 +88,12 @@ impl Default for WhatsAppPluginConfig {
         Self {
             version: default_version(),
             db_path: None,
+            read_only: false,
             auto_typing_on_speak: default_auto_typing_on_speak(),
             auto_mark_read: default_auto_mark_read(),
             history_grace_secs: default_history_grace_secs(),
+            history: default_history_enabled(),
+            history_days: default_history_days(),
             approve_emojis: default_approve_emojis(),
             deny_emojis: default_deny_emojis(),
         }
@@ -142,12 +168,18 @@ impl WhatsAppPluginConfig {
             "# Defaults to $MONOHARNESS_PLUGIN_STATE_DIR/session.db if set,\n",
             "# otherwise $XDG_DATA_HOME/monoharness/whatsapp/session.db (~/.local/share/monoharness/whatsapp/session.db).\n",
             "# db_path = \"/path/to/session.db\"\n\n",
+            "# Read this number and never write from it: no replies, reactions, typing sign or read receipts.\n",
+            "read_only = false\n\n",
             "# Send composing/paused chatstate indicators around chat.speak delivery.\n",
             "auto_typing_on_speak = true\n\n",
-            "# Automatically send read receipts for translated inbound WhatsApp messages.\n",
+            "# Send blue ticks when an assistant starts to answer; what nobody answers stays unread.\n",
             "auto_mark_read = true\n\n",
-            "# Clock-skew grace window (seconds) before boot timestamp for dropping history messages.\n",
+            "# Clock-skew grace window (seconds) before boot timestamp for classifying history.\n",
             "history_grace_secs = 15\n\n",
+            "# Take in old messages delivered by WhatsApp (false switches history off).\n",
+            "history = true\n\n",
+            "# Days of WhatsApp history to keep (0 = all delivered history, no limit).\n",
+            "history_days = 0\n\n",
             "# Emoji reactions on an approval.prompt message that resolve the action as approved.\n",
             "approve_emojis = [\"👍\", \"✅\"]\n\n",
             "# Emoji reactions on an approval.prompt message that resolve the action as denied.\n",
@@ -160,7 +192,12 @@ impl WhatsAppPluginConfig {
     /// `MONOHARNESS_PLUGIN_STATE_DIR`, `XDG_DATA_HOME`, and `~/.local/share`.
     #[must_use]
     pub fn resolve_db_path(&self) -> PathBuf {
-        if let Some(custom) = self.db_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(custom) = self
+            .db_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return expand_tilde(custom);
         }
         default_session_db_path()
