@@ -47,6 +47,8 @@ pub struct GroupSummary {
     pub is_announcement: bool,
     /// `true` when the linked own account is an admin or super-admin of this group.
     pub own_is_admin: bool,
+    /// When the group was made; 0 when WhatsApp does not say.
+    pub made_at_ms: u64,
 }
 
 /// Summary of a followed WhatsApp channel (newsletter).
@@ -655,6 +657,7 @@ impl WhatsAppTransport for LiveWhatsAppTransport {
                         .collect(),
                     is_announcement,
                     own_is_admin,
+                    made_at_ms: m.creation_time.unwrap_or(0).saturating_mul(1000),
                 }
             })
             .collect())
@@ -1072,6 +1075,7 @@ impl WhatsAppTransport for OfflineWhatsAppTransport {
                     participants,
                     is_announcement: false,
                     own_is_admin: true,
+                    made_at_ms: 0,
                 })
             })
             .collect())

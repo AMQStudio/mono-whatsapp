@@ -83,8 +83,15 @@ pub enum FromPhone {
     Linked(Jid),
     Message(Box<InboundMessage>),
     HistorySync(Box<LazyHistorySync>),
-    Channel { jid: Jid, title: String },
-    ChannelMessages { messages: Vec<ChannelMessage> },
+    /// The account is in one more group.
+    Groups,
+    Channel {
+        jid: Jid,
+        title: String,
+    },
+    ChannelMessages {
+        messages: Vec<ChannelMessage>,
+    },
     LoggedOut,
 }
 
@@ -185,6 +192,7 @@ impl PhoneLine {
                     .lock()
                     .expect("groups")
                     .insert(id, (title, members, is_announcement, admins));
+                return Some(FromPhone::Groups);
             } else if let Some(id) = text("channel") {
                 match id.parse::<Jid>() {
                     Ok(jid) => {
@@ -746,6 +754,7 @@ impl WhatsAppTransport for FakePhone {
                     participants: members.clone(),
                     is_announcement: *is_announcement,
                     own_is_admin,
+                    made_at_ms: 0,
                 })
             })
             .collect())

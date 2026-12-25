@@ -25,7 +25,7 @@ use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::config::{DEFAULT_HISTORY_DAYS, DEFAULT_HISTORY_ENABLED, OFFLINE_HISTORY_THRESHOLD_MS};
 use crate::seen::EmittedLog;
-use crate::transport::{ChannelMessage, WhatsAppTransport};
+use crate::transport::{ChannelMessage, GroupSummary, WhatsAppTransport};
 use crate::types::{
     INLINE_ATTACHMENT_CAP_BYTES, PRE_BOOT_GRACE_MS, bare_jid_string, chat_kind_for_jid,
     is_status_broadcast, jid_to_actor, jid_to_place, parse_user_jid,
@@ -264,6 +264,45 @@ pub struct InboundTranslator {
     pub poll_secrets: PollSecretCache,
     /// LIDs already reported once as having no known phone number.
     unmapped_lids_logged: HashSet<String>,
+}
+
+/// What somebody said at `place`, without anything that only some messages have.
+fn percept_of(
+    idempotency_key: impl Into<String>,
+    actor: ActorId,
+    place: monoharness_body_sdk::PlaceId,
+    audience: Audience,
+    at_ms: u64,
+    payload: Vec<u8>,
+) -> PerceptEmitParams {
+    let length = payload.len() as u64;
+    PerceptEmitParams {
+        headers: Waist2Headers::new(idempotency_key),
+        actor: actor.clone(),
+        origin_actor: Some(OriginActor::new(actor)),
+        channel: Some(ChannelId::new(place.as_str())),
+        place,
+        audience: Some(audience),
+        timestamp_ms: Time::from_millis(at_ms),
+        payload: OpaquePayload::from_bytes(payload),
+        taint: Taint::Untrusted,
+        addressees: Vec::new(),
+        named: Vec::new(),
+        orient: Vec::new(),
+        reply_to: None,
+        correlation_id: None,
+        delta_obs: None,
+        channel_prediction: None,
+        length: Some(length),
+        negative_flag: None,
+        repair: None,
+        continued_attention: None,
+        f_modal: None,
+        embeddings: Vec::new(),
+        attachments: Vec::new(),
+        dialogue_act_gap: None,
+        peer_expertise_margin: None,
+    }
 }
 
 impl InboundTranslator {
@@ -1090,7 +1129,6 @@ impl InboundTranslator {
             }
         }
         let payload_bytes = serde_json::to_vec(&payload_json).ok()?;
-        let length = payload_bytes.len() as u64;
 
         let named: Vec<ActorId> = named_jids
             .into_iter()
@@ -1126,32 +1164,55 @@ impl InboundTranslator {
             };
 
         Some(InboundAction::PerceptEmit(Box::new(PerceptEmitParams {
-            headers: Waist2Headers::new(idempotency_key),
-            actor: actor.clone(),
-            origin_actor: Some(OriginActor::new(actor)),
-            place: place.clone(),
-            audience: Some(audience),
-            timestamp_ms: Time::from_millis(msg_timestamp_ms),
-            payload: OpaquePayload::from_bytes(payload_bytes),
-            taint: Taint::Untrusted,
             addressees,
             named,
-            orient: Vec::new(),
-            reply_to: None,
             correlation_id,
-            channel: Some(ChannelId::new(place.as_str())),
-            delta_obs: None,
-            channel_prediction: None,
-            length: Some(length),
-            negative_flag: None,
-            repair: None,
-            continued_attention: None,
-            f_modal: None,
-            embeddings: Vec::new(),
             attachments,
-            dialogue_act_gap: None,
-            peer_expertise_margin: None,
+            ..percept_of(
+                idempotency_key,
+                actor,
+                place,
+                audience,
+                msg_timestamp_ms,
+                payload_bytes,
+            )
         })))
+    }
+
+    /// Tells the harness of a group before anybody writes there, so that the owner can speak of it
+    /// by its name. It goes where old messages go: nobody is asked to answer.
+    pub fn group_known(
+        &mut self,
+        group: &GroupSummary,
+        transport: &mut dyn WhatsAppTransport,
+    ) -> Option<(String, String, PerceptEmitParams)> {
+        const KNOWN: &str = "known";
+        let own = transport
+            .own_jid()
+            .map(|own| jid_to_actor(&own.to_non_ad()));
+        let members = group.participants.iter().map(jid_to_actor);
+        let mut audience: BTreeSet<ActorId> = members.filter(|m| Some(m) != own.as_ref()).collect();
+        audience.insert(ActorId::new("soul"));
+        let mut payload = json!({
+            "message_id": KNOWN,
+            "chat_kind": "group",
+            "chat_title": group.title,
+            "text": "",
+            "history": true,
+        });
+        if self.read_only || self.only_admins_write(&group.jid) {
+            payload["listen_only"] = json!(true);
+        }
+        let chat = bare_jid_string(&group.jid);
+        let percept = percept_of(
+            format!("wa-group-{chat}"),
+            jid_to_actor(&group.jid),
+            jid_to_place(&group.jid),
+            Audience::new(audience),
+            group.made_at_ms,
+            serde_json::to_vec(&payload).ok()?,
+        );
+        Some((chat, KNOWN.to_owned(), percept))
     }
 
     #[allow(clippy::too_many_arguments)]

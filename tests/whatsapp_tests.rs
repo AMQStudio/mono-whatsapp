@@ -2781,3 +2781,32 @@ fn fake_phone_skips_bad_lines_and_defaults_dm_sender_to_chat() {
         )]
     );
 }
+
+#[test]
+fn a_group_is_known_before_anybody_writes_there() {
+    let mut body = WhatsAppBody::offline(default_body_id());
+    let mut translator = InboundTranslator::new(1_000);
+    let group = body_whatsapp::transport::GroupSummary {
+        jid: "123@g.us".parse().unwrap(),
+        title: "Kelas A".to_owned(),
+        participants: vec!["628111@s.whatsapp.net".parse().unwrap()],
+        is_announcement: true,
+        own_is_admin: false,
+        made_at_ms: 500,
+    };
+    translator.set_group_announcement(&group.jid, true, false);
+    let (transport, _, _) = body.inbound_context_mut();
+    let (chat, _, percept) = translator.group_known(&group, transport).unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(percept.payload.as_bytes()).unwrap();
+    assert_eq!(chat, "123@g.us");
+    assert_eq!(percept.place.as_str(), "wa:group:123@g.us");
+    assert_eq!(payload["chat_title"], "Kelas A");
+    assert_eq!(payload["history"], true, "it wakes nobody");
+    assert_eq!(payload["listen_only"], true);
+    assert!(percept.addressees.is_empty());
+    assert_eq!(
+        percept.audience.unwrap().len(),
+        2,
+        "its member and the assistant"
+    );
+}

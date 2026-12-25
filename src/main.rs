@@ -982,6 +982,8 @@ enum ServeEvent {
     ChannelTitle(whatsapp_rust::Jid, String),
     #[cfg(feature = "fake-phone")]
     ChannelMessages(Vec<ChannelMessage>),
+    #[cfg(feature = "fake-phone")]
+    Groups,
 }
 
 /// Ends the plugin after the phone removed this device: its session can never be used again, and
@@ -1025,6 +1027,11 @@ async fn run_with_fake_phone(
                             .build(),
                     );
                     if live_tx.send(ServeEvent::Wa(Arc::new(event))).is_err() {
+                        break;
+                    }
+                }
+                FromPhone::Groups => {
+                    if live_tx.send(ServeEvent::Groups).is_err() {
                         break;
                     }
                 }
@@ -1450,6 +1457,35 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
             }
         }
 
+        // The groups of the account: who is in them, who may write, and that they are there at all.
+        let know_groups = |translator: &mut InboundTranslator,
+                           emitted_log: &EmittedLog,
+                           pending_chunks: &mut VecDeque<PendingChunk>| {
+            let mut body_guard = ev_body.lock().expect("body lock");
+            let (transport, _, _) = body_guard.inbound_context_mut();
+            let mut items = VecDeque::new();
+            let mut may_write = Vec::new();
+            for g in transport.get_participating_groups().unwrap_or_default() {
+                translator.set_group_title(&g.jid, g.title.clone());
+                translator.set_group_announcement(&g.jid, g.is_announcement, g.own_is_admin);
+                may_write.push((jid_to_place(&g.jid), !g.is_announcement || g.own_is_admin));
+                let known = translator.group_known(&g, transport);
+                items.extend(known.filter(|(chat, id, _)| !emitted_log.contains(chat, id)));
+                translator.group_audience.seed(&g.jid, g.participants);
+            }
+            for (place, may) in may_write {
+                body_guard.register_place(place.clone());
+                body_guard.set_group_write_access(&place, may);
+            }
+            if !items.is_empty() {
+                pending_chunks.push_back(PendingChunk {
+                    spool_path: None,
+                    items,
+                    failed: false,
+                });
+            }
+        };
+
         let handle_live = |ev: ServeEvent,
                            translator: &mut InboundTranslator,
                            emitted_log: &mut EmittedLog,
@@ -1462,31 +1498,18 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
                     translator.set_channel_title(&jid, title);
                 }
                 #[cfg(feature = "fake-phone")]
+                ServeEvent::Groups => know_groups(translator, emitted_log, pending_chunks),
+                #[cfg(feature = "fake-phone")]
                 ServeEvent::ChannelMessages(_) => {}
                 ServeEvent::Wa(event) => match &*event {
                     Event::Connected(_) => {
                         eprintln!("WhatsApp live session connected.");
-                        let (groups, channels) = {
+                        know_groups(translator, emitted_log, pending_chunks);
+                        let channels = {
                             let mut body_guard = ev_body.lock().expect("body lock");
                             let (transport, _, _) = body_guard.inbound_context_mut();
-                            let groups = transport.get_participating_groups().unwrap_or_default();
-                            let channels = transport.list_channels().unwrap_or_default();
-                            (groups, channels)
+                            transport.list_channels().unwrap_or_default()
                         };
-                        for g in groups {
-                            translator.set_group_title(&g.jid, g.title);
-                            translator.set_group_announcement(
-                                &g.jid,
-                                g.is_announcement,
-                                g.own_is_admin,
-                            );
-                            let place = jid_to_place(&g.jid);
-                            ev_body.lock().expect("body lock").set_group_write_access(
-                                &place,
-                                !g.is_announcement || g.own_is_admin,
-                            );
-                            translator.group_audience.seed(&g.jid, g.participants);
-                        }
                         for ch in channels {
                             translator.set_channel_title(&ch.jid, ch.title);
                             let mut msgs = {
@@ -1700,7 +1723,7 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
                         }
                     }
                     #[cfg(feature = "fake-phone")]
-                    Ok(ServeEvent::ChannelTitle(_, _)) => {}
+                    Ok(ServeEvent::ChannelTitle(_, _) | ServeEvent::Groups) => {}
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         history_closed = true;
