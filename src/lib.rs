@@ -25,7 +25,10 @@ pub use inbound::{
     MemoryBlobStager, OldestChatMessage, PendingApprovalBinding, PendingApprovalPromptMap,
     PollSecretCache,
 };
-pub use seen::{EMITTED_LOG_FILENAME, EmittedLog, ON_DEMAND_LOG_FILENAME, OnDemandLog};
+pub use seen::{
+    EMITTED_LOG_FILENAME, EmittedLog, ON_DEMAND_LOG_FILENAME, OnDemandLog, UNHEARD_LOG_FILENAME,
+    UnheardLog,
+};
 pub use transport::{
     ChannelInfo, ChannelMessage, GroupSummary, Guarded, LiveWhatsAppTransport,
     OfflineWhatsAppTransport, PreparedMedia, PreparedSticker, READ_ONLY, RecordedOutboundAction,

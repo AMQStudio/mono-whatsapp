@@ -15,9 +15,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use body_whatsapp::ChannelMessage;
 use body_whatsapp::{
     BlobStager, ContactName, Contacts, DEFAULT_BODY_ID, EmittedLog, FileRef, Files, InboundAction,
-    InboundTranslator, LiveWhatsAppTransport, MemoryBlobLookup, OnDemandLog, UnreadMessage,
-    WhatsAppBody, WhatsAppPluginConfig, WhatsAppTransport, bare_jid_string, jid_to_place,
-    resolve_state_dir_from_env,
+    InboundTranslator, LiveWhatsAppTransport, MemoryBlobLookup, OnDemandLog, UnheardLog,
+    UnreadMessage, WhatsAppBody, WhatsAppPluginConfig, WhatsAppTransport, bare_jid_string,
+    jid_to_place, resolve_state_dir_from_env,
 };
 use crossterm::event::{self, Event as CrosstermEvent, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::tty::IsTty;
@@ -39,6 +39,8 @@ use whatsapp_rust::wacore::appstate::patch_decode::WAPatchName;
 use whatsapp_rust::wacore::store::traits::AppSyncStore as _;
 use whatsapp_rust::wacore::types::events::{ConnectFailureReason, Event, EventKind};
 
+/// The gateway has too much to do to take a message now.
+const RPC_BACKPRESSURE: i32 = -32099;
 /// How long after the phone was linked the first full connection may take.
 const LINKED_PATIENCE: Duration = Duration::from_secs(10);
 /// How long closing that connection may take.
@@ -916,6 +918,24 @@ fn run_offline_stdio(body_id: String, config: WhatsAppPluginConfig) -> Result<()
 
 type PendingOutbound = Arc<Mutex<HashMap<RpcId, oneshot::Sender<Waist2Response<Value>>>>>;
 
+/// The line that hands `percept` to the gateway, and where its answer arrives.
+fn percept_request(
+    outbound: &Mutex<OutboundBuilder>,
+    pending: &PendingOutbound,
+    percept: monoharness_body_sdk::PerceptEmitParams,
+) -> Option<(String, oneshot::Receiver<Waist2Response<Value>>)> {
+    let id = outbound.lock().expect("outbound lock").next_rpc_id();
+    let req = Waist2Request::new(
+        Some(id.clone()),
+        monoharness_body_sdk::Waist2Method::PerceptEmit,
+        percept,
+    );
+    let wire = serde_json::to_string(&req).ok()?;
+    let (tx, rx) = oneshot::channel();
+    pending.lock().expect("pending lock").insert(id, tx);
+    Some((wire, rx))
+}
+
 struct StdioBlobStager {
     rt: tokio::runtime::Handle,
     outbound: Arc<Mutex<OutboundBuilder>>,
@@ -1459,19 +1479,44 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
         }
         let mut pending_chunks: VecDeque<PendingChunk> = VecDeque::new();
 
-        let send_percept = |percept: monoharness_body_sdk::PerceptEmitParams| {
-            let req = {
-                let mut ob = ev_outbound.lock().expect("outbound lock");
-                let id = ob.next_rpc_id();
-                monoharness_body_sdk::Waist2Request::new(
-                    Some(id),
-                    monoharness_body_sdk::Waist2Method::PerceptEmit,
-                    percept,
-                )
+        let unheard = Arc::new(Mutex::new(
+            state_dir
+                .as_deref()
+                .map_or_else(UnheardLog::default, UnheardLog::load_from_dir),
+        ));
+        let hand_over = |n: u64, percept: monoharness_body_sdk::PerceptEmitParams| {
+            let (outbound, pending) = (Arc::clone(&ev_outbound), Arc::clone(&ev_pending));
+            let (stdout, unheard) = (ev_stdout.clone(), Arc::clone(&unheard));
+            // The first try is sent here, so that messages keep their order.
+            let Some((wire, mut answer)) = percept_request(&outbound, &pending, percept.clone())
+            else {
+                return;
             };
-            if let Ok(wire) = serde_json::to_string(&req) {
-                let _ = ev_stdout.blocking_send(wire);
+            if stdout.blocking_send(wire).is_err() {
+                return;
             }
+            ev_rt.spawn(async move {
+                // Without an answer the gateway has stopped. The message waits for the next start.
+                while let Ok(resp) = answer.await {
+                    if resp.error.is_none_or(|e| e.code != RPC_BACKPRESSURE) {
+                        unheard.lock().expect("unheard lock").heard(n);
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let Some((wire, next)) = percept_request(&outbound, &pending, percept.clone())
+                    else {
+                        return;
+                    };
+                    if stdout.send(wire).await.is_err() {
+                        return;
+                    }
+                    answer = next;
+                }
+            });
+        };
+        let send_percept = |percept: monoharness_body_sdk::PerceptEmitParams| {
+            let n = unheard.lock().expect("unheard lock").add(&percept);
+            hand_over(n, percept);
         };
 
         let send_percept_and_wait = |percept: monoharness_body_sdk::PerceptEmitParams| -> bool {
@@ -1811,6 +1856,11 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
                 },
             }
         };
+
+        let left = unheard.lock().expect("unheard lock").waiting();
+        for (n, percept) in left {
+            hand_over(n, percept);
+        }
 
         let mut live_closed = false;
         let mut history_closed = false;
