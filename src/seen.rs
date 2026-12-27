@@ -9,12 +9,15 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 
+use monoharness_body_sdk::PerceptEmitParams;
 use serde::{Deserialize, Serialize};
 
 /// Maximum message IDs remembered per chat in the in-memory set and compacted log.
 const MAX_IDS_PER_CHAT: usize = 20_000;
 /// Filename inside the plugin state directory for emitted message IDs.
 pub const EMITTED_LOG_FILENAME: &str = "emitted_messages.jsonl";
+/// Filename of the messages the gateway has not taken yet.
+pub const UNHEARD_LOG_FILENAME: &str = "unheard_messages.jsonl";
 /// Filename tracking chats already queried via on-demand PDO history sync.
 pub const ON_DEMAND_LOG_FILENAME: &str = "history_on_demand.jsonl";
 
@@ -315,6 +318,126 @@ impl OnDemandLog {
         for chat in &self.requested {
             serde_json::to_writer(&mut buf, chat)
                 .map_err(|e| format!("failed to serialize on-demand entry: {e}"))?;
+            buf.push(b'\n');
+        }
+        write_atomic(path, &buf)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum UnheardLine {
+    Waits {
+        n: u64,
+        percept: Box<PerceptEmitParams>,
+    },
+    Heard {
+        heard: u64,
+    },
+}
+
+/// Messages that WhatsApp counts as delivered and the gateway has not taken yet
+/// (`<state_dir>/unheard_messages.jsonl`). WhatsApp sends none of them again.
+#[derive(Debug, Default)]
+pub struct UnheardLog {
+    path: Option<PathBuf>,
+    waiting: BTreeMap<u64, PerceptEmitParams>,
+    next: u64,
+}
+
+impl UnheardLog {
+    /// Loads `<state_dir>/unheard_messages.jsonl` if present and drops what was heard from it.
+    #[must_use]
+    pub fn load_from_dir(state_dir: &Path) -> Self {
+        let path = state_dir.join(UNHEARD_LOG_FILENAME);
+        let mut log = Self {
+            path: Some(path.clone()),
+            ..Self::default()
+        };
+        let Ok(file) = fs::File::open(&path) else {
+            return log;
+        };
+        for raw in BufReader::new(file).lines().map_while(Result::ok) {
+            match serde_json::from_str(&raw) {
+                Ok(UnheardLine::Waits { n, percept }) => {
+                    log.waiting.insert(n, *percept);
+                    log.next = log.next.max(n + 1);
+                }
+                Ok(UnheardLine::Heard { heard }) => {
+                    log.waiting.remove(&heard);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "whatsapp: skipping corrupt line in '{}': {err}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        if let Err(err) = log.compact() {
+            eprintln!("whatsapp: failed to compact '{}': {err}", path.display());
+        }
+        log
+    }
+
+    /// Keeps `percept` until [`Self::heard`] is called with the number returned.
+    pub fn add(&mut self, percept: &PerceptEmitParams) -> u64 {
+        let n = self.next;
+        self.next += 1;
+        self.waiting.insert(n, percept.clone());
+        self.append(&UnheardLine::Waits {
+            n,
+            percept: Box::new(percept.clone()),
+        });
+        n
+    }
+
+    /// The gateway has taken message `n`.
+    pub fn heard(&mut self, n: u64) {
+        if self.waiting.remove(&n).is_none() {
+            return;
+        }
+        // Mostly nothing waits: the file starts anew instead of growing.
+        if self.waiting.is_empty() {
+            if let Err(err) = self.compact() {
+                eprintln!("whatsapp: {err}");
+            }
+        } else {
+            self.append(&UnheardLine::Heard { heard: n });
+        }
+    }
+
+    /// What still waits, oldest first.
+    #[must_use]
+    pub fn waiting(&self) -> Vec<(u64, PerceptEmitParams)> {
+        self.waiting.iter().map(|(n, p)| (*n, p.clone())).collect()
+    }
+
+    fn append(&self, line: &UnheardLine) {
+        let Some(path) = &self.path else { return };
+        let kept = serde_json::to_vec(line)
+            .map_err(|e| format!("failed to serialize an unheard message: {e}"))
+            .and_then(|mut bytes| {
+                bytes.push(b'\n');
+                append_bytes(path, &bytes)
+            });
+        if let Err(err) = kept {
+            eprintln!("whatsapp: {err}");
+        }
+    }
+
+    fn compact(&self) -> Result<(), String> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let mut buf = Vec::new();
+        for (n, percept) in &self.waiting {
+            let line = UnheardLine::Waits {
+                n: *n,
+                percept: Box::new(percept.clone()),
+            };
+            serde_json::to_writer(&mut buf, &line)
+                .map_err(|e| format!("failed to serialize an unheard message: {e}"))?;
             buf.push(b'\n');
         }
         write_atomic(path, &buf)
