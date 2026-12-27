@@ -2882,3 +2882,38 @@ fn a_group_is_known_before_anybody_writes_there() {
         "its member and the assistant"
     );
 }
+
+/// WhatsApp counts a message as delivered as soon as the plugin has it, and never sends it again.
+#[test]
+fn a_message_the_gateway_never_took_is_there_after_a_restart() {
+    use body_whatsapp::{UNHEARD_LOG_FILENAME, UnheardLog};
+    use monoharness_body_sdk::{Percept, PerceptEmitParams, Waist2Headers};
+
+    let dir = tempfile::tempdir().unwrap();
+    let said = |text: &str| {
+        let percept = Percept::minimal(
+            ActorId::new("wa:user:1"),
+            PlaceId::new("wa:dm:1"),
+            Audience::new([ActorId::new("wa:user:1"), ActorId::new("soul")]),
+            Time::from_millis(1),
+            OpaquePayload::from_bytes(text.as_bytes()),
+        );
+        PerceptEmitParams::from_percept(Waist2Headers::new(text), percept)
+    };
+    let mut log = UnheardLog::load_from_dir(dir.path());
+    let first = log.add(&said("open today?"));
+    let second = log.add(&said("how much?"));
+    log.heard(first);
+
+    let mut log = UnheardLog::load_from_dir(dir.path());
+    assert_eq!(log.waiting(), [(second, said("how much?"))]);
+    let third = log.add(&said("hello?"));
+    assert!(
+        third > second,
+        "a new message takes no number that is in use"
+    );
+    log.heard(second);
+    log.heard(third);
+    let kept = std::fs::read(dir.path().join(UNHEARD_LOG_FILENAME)).unwrap();
+    assert!(kept.is_empty(), "nothing is left of messages that arrived");
+}
