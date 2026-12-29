@@ -1047,53 +1047,89 @@ async fn run_with_fake_phone(
     let own = device.map_err(|e| e.to_string())?.and_then(|d| d.pn);
     let hello = serde_json::json!({ "op": "serve", "own": own.as_ref().map(ToString::to_string) });
     let (phone, mut line) = call(address, &hello, own)?;
-    let stop_stream = phone.try_clone_stream()?;
+    let phone_slot = phone.stream_slot();
+    let reader_slot = Arc::clone(&phone_slot);
+    let stop_slot = Arc::clone(&phone_slot);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let reader_stop = Arc::clone(&stop_flag);
+    let reader_addr = address.to_owned();
     let (live_tx, live_rx) = std::sync::mpsc::channel::<ServeEvent>();
     let (history_tx, history_rx) = std::sync::mpsc::channel::<ServeEvent>();
     let state_dir = effective_state_dir(db_path);
     let session = db_path.to_owned();
     let reader = std::thread::spawn(move || {
-        while let Some(happened) = line.next() {
-            match happened {
-                FromPhone::LoggedOut => end_unlinked(&session),
-                FromPhone::Message(m) => {
-                    let event = Event::Messages(
-                        whatsapp_rust::types::events::MessageBatch::builder()
-                            .messages(vec![*m].into())
-                            .origin(whatsapp_rust::types::events::BatchOrigin::Live)
-                            .build(),
-                    );
-                    if live_tx.send(ServeEvent::Wa(Arc::new(event))).is_err() {
+        loop {
+            while let Some(happened) = line.next() {
+                match happened {
+                    FromPhone::LoggedOut => end_unlinked(&session),
+                    FromPhone::Message(m) => {
+                        let event = Event::Messages(
+                            whatsapp_rust::types::events::MessageBatch::builder()
+                                .messages(vec![*m].into())
+                                .origin(whatsapp_rust::types::events::BatchOrigin::Live)
+                                .build(),
+                        );
+                        if live_tx.send(ServeEvent::Wa(Arc::new(event))).is_err() {
+                            return;
+                        }
+                    }
+                    FromPhone::Groups => {
+                        if live_tx.send(ServeEvent::Groups).is_err() {
+                            return;
+                        }
+                    }
+                    FromPhone::HistorySync(sync) => {
+                        if history_tx
+                            .send(ServeEvent::Wa(Arc::new(Event::HistorySync(sync))))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    FromPhone::Channel { jid, title } => {
+                        if live_tx.send(ServeEvent::ChannelTitle(jid, title)).is_err() {
+                            return;
+                        }
+                    }
+                    FromPhone::ChannelMessages { messages } => {
+                        if history_tx
+                            .send(ServeEvent::ChannelMessages(messages))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Mark disconnected immediately so sends fail with "nothing was sent" before writing.
+            reader_slot.lock().expect("phone slot").take();
+            if reader_stop.load(Ordering::Acquire) {
+                break;
+            }
+            let mut delay = Duration::from_millis(200);
+            loop {
+                if reader_stop.load(Ordering::Acquire) {
+                    return;
+                }
+                match line.reconnect(&reader_addr, &hello) {
+                    Ok(new_stream) => {
+                        *reader_slot.lock().expect("phone slot") = Some(new_stream);
                         break;
                     }
-                }
-                FromPhone::Groups => {
-                    if live_tx.send(ServeEvent::Groups).is_err() {
-                        break;
+                    Err(_) => {
+                        let mut slept = Duration::ZERO;
+                        while slept < delay {
+                            if reader_stop.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let step = (delay - slept).min(Duration::from_millis(50));
+                            std::thread::sleep(step);
+                            slept += step;
+                        }
+                        delay = (delay * 2).min(Duration::from_secs(1));
                     }
                 }
-                FromPhone::HistorySync(sync) => {
-                    if history_tx
-                        .send(ServeEvent::Wa(Arc::new(Event::HistorySync(sync))))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                FromPhone::Channel { jid, title } => {
-                    if live_tx.send(ServeEvent::ChannelTitle(jid, title)).is_err() {
-                        break;
-                    }
-                }
-                FromPhone::ChannelMessages { messages } => {
-                    if history_tx
-                        .send(ServeEvent::ChannelMessages(messages))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-                _ => {}
             }
         }
     });
@@ -1107,7 +1143,10 @@ async fn run_with_fake_phone(
         state_dir,
         None,
         async move {
-            let _ = stop_stream.shutdown(std::net::Shutdown::Both);
+            stop_flag.store(true, Ordering::Release);
+            if let Some(stream) = stop_slot.lock().expect("phone slot").take() {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
             let _ = tokio::task::spawn_blocking(move || reader.join()).await;
         },
     )
