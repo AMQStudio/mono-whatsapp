@@ -629,6 +629,11 @@ fn chrono_at(ms: i64) -> Option<whatsapp_rust::chrono::DateTime<whatsapp_rust::c
 }
 
 impl FakePhone {
+    /// Clones the underlying socket so another thread can close it to wake the reader.
+    pub fn try_clone_stream(&self) -> Result<TcpStream, String> {
+        self.line.try_clone().map_err(|e| e.to_string())
+    }
+
     fn send(&mut self, mut what: Value) -> Result<String, String> {
         self.sent += 1;
         let id = format!("FAKE{:08}", self.sent);

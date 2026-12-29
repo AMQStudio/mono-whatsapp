@@ -2917,3 +2917,294 @@ fn a_message_the_gateway_never_took_is_there_after_a_restart() {
     let kept = std::fs::read(dir.path().join(UNHEARD_LOG_FILENAME)).unwrap();
     assert!(kept.is_empty(), "nothing is left of messages that arrived");
 }
+
+#[cfg(feature = "fake-phone")]
+mod shutdown_regression {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use body_whatsapp::{DEFAULT_BODY_ID, UNHEARD_LOG_FILENAME};
+    use monoharness_body_sdk::{
+        BodyId, BodyShutdownParams, PerceptEmitParams, RpcId, Waist2Headers, Waist2Method,
+        Waist2Request, Waist2Response,
+    };
+    use serde_json::{Value, json};
+
+    /// Keeps one fake-phone connection open for `serve` and accepts `pair` requests.
+    fn start_phone(
+        on_serve: Option<impl FnOnce(&mut TcpStream) + Send + 'static>,
+    ) -> (
+        String,
+        Arc<Mutex<Option<TcpStream>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake phone");
+        let addr = listener.local_addr().expect("local addr").to_string();
+        let serve_stream: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
+        let kept = Arc::clone(&serve_stream);
+        let handle = std::thread::spawn(move || {
+            let mut on_serve = on_serve;
+            for conn in listener.incoming() {
+                let Ok(mut stream) = conn else { break };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut hello = String::new();
+                if reader.read_line(&mut hello).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let op: Value = serde_json::from_str(&hello).unwrap_or(Value::Null);
+                match op.get("op").and_then(Value::as_str) {
+                    Some("pair") => {
+                        let _ = writeln!(stream, r#"{{"linked":"6281110000@s.whatsapp.net"}}"#);
+                        let _ = stream.flush();
+                        let mut sink = String::new();
+                        let _ = reader.read_line(&mut sink);
+                    }
+                    Some("serve") => {
+                        if let Some(cb) = on_serve.take() {
+                            cb(&mut stream);
+                        }
+                        *kept.lock().expect("kept lock") = Some(stream);
+                        // Hold the socket open like a real phone until the plugin disconnects.
+                        let mut buf = String::new();
+                        while reader.read_line(&mut buf).unwrap_or(0) > 0 {
+                            buf.clear();
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        });
+        (addr, serve_stream, handle)
+    }
+
+    fn pair_db(addr: &str, db_path: &Path, state_dir: &Path) {
+        let out = Command::new(env!("CARGO_BIN_EXE_body-whatsapp"))
+            .args(["pair", "--db", db_path.to_str().expect("utf8 db")])
+            .env("WHATSAPP_FAKE_PHONE", addr)
+            .env("MONOHARNESS_PLUGIN_STATE_DIR", state_dir)
+            .env("MONOHARNESS_BODY_STATE_DIR", state_dir)
+            .output()
+            .expect("run pair");
+        assert!(
+            out.status.success(),
+            "pair failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn spawn_live(addr: &str, db_path: &Path, state_dir: &Path) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_body-whatsapp"))
+            .args(["--db", db_path.to_str().expect("utf8 db"), "--live"])
+            .env("WHATSAPP_FAKE_PHONE", addr)
+            .env("MONOHARNESS_PLUGIN_STATE_DIR", state_dir)
+            .env("MONOHARNESS_BODY_STATE_DIR", state_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn body-whatsapp")
+    }
+
+    fn shutdown_line(id: &str) -> String {
+        let req = Waist2Request::new(
+            Some(RpcId::Str(id.to_owned())),
+            Waist2Method::BodyShutdown,
+            BodyShutdownParams {
+                headers: Waist2Headers::new(id),
+                body_id: BodyId::new(DEFAULT_BODY_ID),
+                reason: Some("regression_test".to_owned()),
+            },
+        );
+        serde_json::to_string(&req).expect("serialize shutdown")
+    }
+
+    fn wait_exit_within(child: &mut Child, limit: Duration) -> std::process::ExitStatus {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                return status;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("body-whatsapp did not stop by itself within {limit:?}");
+    }
+
+    fn read_until_id(
+        stdout: &mut BufReader<std::process::ChildStdout>,
+        wanted_id: &str,
+    ) -> Waist2Response<Value> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = stdout.read_line(&mut line).expect("read stdout");
+            assert!(n > 0, "stdout closed before response '{wanted_id}'");
+            if let Ok(resp) = serde_json::from_str::<Waist2Response<Value>>(&line)
+                && matches!(resp.id.as_ref(), Some(RpcId::Str(s)) if s == wanted_id)
+            {
+                return resp;
+            }
+        }
+    }
+
+    fn read_until_percept(
+        stdout: &mut BufReader<std::process::ChildStdout>,
+        needle: &str,
+    ) -> Waist2Request<PerceptEmitParams> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = stdout.read_line(&mut line).expect("read stdout");
+            assert!(n > 0, "stdout closed before percept containing '{needle}'");
+            if let Ok(req) = serde_json::from_str::<Waist2Request<PerceptEmitParams>>(&line)
+                && req.method == Waist2Method::PerceptEmit
+                && String::from_utf8_lossy(req.params.payload.as_bytes()).contains(needle)
+            {
+                return req;
+            }
+        }
+    }
+
+    #[test]
+    fn stops_on_shutdown_with_stdin_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("session.db");
+        let state_dir = dir.path().join("state");
+        let (addr, kept, server) = start_phone(None::<fn(&mut TcpStream)>);
+        pair_db(&addr, &db_path, &state_dir);
+
+        let mut child = spawn_live(&addr, &db_path, &state_dir);
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+
+        writeln!(stdin, "{}", shutdown_line("stop-closed")).expect("write shutdown");
+        stdin.flush().expect("flush");
+        drop(stdin);
+
+        let resp = read_until_id(&mut stdout, "stop-closed");
+        assert!(resp.error.is_none(), "shutdown returned error: {resp:?}");
+        let status = wait_exit_within(&mut child, Duration::from_secs(1));
+        assert!(status.success(), "expected exit 0, got {status}");
+
+        drop(kept);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn stops_on_shutdown_with_stdin_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("session.db");
+        let state_dir = dir.path().join("state");
+        let (addr, kept, server) = start_phone(None::<fn(&mut TcpStream)>);
+        pair_db(&addr, &db_path, &state_dir);
+
+        let mut child = spawn_live(&addr, &db_path, &state_dir);
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+
+        writeln!(stdin, "{}", shutdown_line("stop-open")).expect("write shutdown");
+        stdin.flush().expect("flush");
+        // Intentionally keep `stdin` open until after the child has exited.
+
+        let resp = read_until_id(&mut stdout, "stop-open");
+        assert!(resp.error.is_none(), "shutdown returned error: {resp:?}");
+        let status = wait_exit_within(&mut child, Duration::from_secs(1));
+        assert!(status.success(), "expected exit 0, got {status}");
+
+        drop(stdin);
+        drop(kept);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn message_before_shutdown_is_handed_over_after_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("session.db");
+        let state_dir = dir.path().join("state");
+        let (addr1, kept1, server1) = start_phone(Some(|stream: &mut TcpStream| {
+            let msg = json!({
+                "message": {
+                    "chat": "6282220000@s.whatsapp.net",
+                    "id": "MSG-BEFORE-STOP-1",
+                    "text": "still here after stop",
+                    "at_ms": 1_700_000_000_000_u64
+                }
+            });
+            let _ = writeln!(stream, "{msg}");
+            let _ = stream.flush();
+        }));
+        pair_db(&addr1, &db_path, &state_dir);
+
+        // First run: receive the message on stdout, do NOT acknowledge it, then shut down.
+        let mut child1 = spawn_live(&addr1, &db_path, &state_dir);
+        let mut stdin1 = child1.stdin.take().expect("stdin1");
+        let mut stdout1 = BufReader::new(child1.stdout.take().expect("stdout1"));
+
+        let first = read_until_percept(&mut stdout1, "still here after stop");
+        assert_eq!(first.method, Waist2Method::PerceptEmit);
+
+        writeln!(stdin1, "{}", shutdown_line("stop-1")).expect("write shutdown 1");
+        stdin1.flush().expect("flush 1");
+        drop(stdin1);
+
+        let resp1 = read_until_id(&mut stdout1, "stop-1");
+        assert!(resp1.error.is_none(), "shutdown 1 error: {resp1:?}");
+        let status1 = wait_exit_within(&mut child1, Duration::from_secs(1));
+        assert!(status1.success(), "expected exit 0, got {status1}");
+
+        let unheard_before =
+            std::fs::read_to_string(state_dir.join(UNHEARD_LOG_FILENAME)).expect("unheard log");
+        assert!(
+            !unheard_before.trim().is_empty(),
+            "unacked message must remain in unheard_messages.jsonl"
+        );
+        drop(kept1);
+        let _ = server1.join();
+
+        // Second run: fake phone sends nothing new; the plugin must re-emit the unheard message.
+        let (addr2, kept2, server2) = start_phone(None::<fn(&mut TcpStream)>);
+        let mut child2 = spawn_live(&addr2, &db_path, &state_dir);
+        let mut stdin2 = child2.stdin.take().expect("stdin2");
+        let mut stdout2 = BufReader::new(child2.stdout.take().expect("stdout2"));
+
+        let replayed = read_until_percept(&mut stdout2, "still here after stop");
+        let ack = Waist2Response::ok(replayed.id, json!({ "accepted": true }));
+        writeln!(stdin2, "{}", serde_json::to_string(&ack).expect("ack json")).expect("write ack");
+        stdin2.flush().expect("flush ack");
+        let unheard_path = state_dir.join(UNHEARD_LOG_FILENAME);
+        let cleared_deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < cleared_deadline {
+            if std::fs::read_to_string(&unheard_path)
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(false)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        writeln!(stdin2, "{}", shutdown_line("stop-2")).expect("write shutdown 2");
+        stdin2.flush().expect("flush 2");
+        drop(stdin2);
+
+        let resp2 = read_until_id(&mut stdout2, "stop-2");
+        assert!(resp2.error.is_none(), "shutdown 2 error: {resp2:?}");
+        let status2 = wait_exit_within(&mut child2, Duration::from_secs(1));
+        assert!(status2.success(), "expected exit 0, got {status2}");
+
+        let unheard_after =
+            std::fs::read_to_string(state_dir.join(UNHEARD_LOG_FILENAME)).expect("unheard log");
+        assert!(
+            unheard_after.trim().is_empty(),
+            "acknowledged message must be cleared from unheard_messages.jsonl, got: {unheard_after}"
+        );
+        drop(kept2);
+        let _ = server2.join();
+    }
+}

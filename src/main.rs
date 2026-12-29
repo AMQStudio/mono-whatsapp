@@ -28,7 +28,6 @@ use monoharness_body_sdk::{
     sha256_hex,
 };
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use whatsapp_rust::bot::Bot;
 use whatsapp_rust::pair_code::PairCodeOptions;
@@ -1048,11 +1047,12 @@ async fn run_with_fake_phone(
     let own = device.map_err(|e| e.to_string())?.and_then(|d| d.pn);
     let hello = serde_json::json!({ "op": "serve", "own": own.as_ref().map(ToString::to_string) });
     let (phone, mut line) = call(address, &hello, own)?;
+    let stop_stream = phone.try_clone_stream()?;
     let (live_tx, live_rx) = std::sync::mpsc::channel::<ServeEvent>();
     let (history_tx, history_rx) = std::sync::mpsc::channel::<ServeEvent>();
     let state_dir = effective_state_dir(db_path);
     let session = db_path.to_owned();
-    std::thread::spawn(move || {
+    let reader = std::thread::spawn(move || {
         while let Some(happened) = line.next() {
             match happened {
                 FromPhone::LoggedOut => end_unlinked(&session),
@@ -1106,6 +1106,10 @@ async fn run_with_fake_phone(
         config,
         state_dir,
         None,
+        async move {
+            let _ = stop_stream.shutdown(std::net::Shutdown::Both);
+            let _ = tokio::task::spawn_blocking(move || reader.join()).await;
+        },
     )
     .await
 }
@@ -1186,6 +1190,10 @@ async fn run_live_stdio(
     let boot_ts_ms = now_epoch_ms();
     let (live_tx, live_rx) = std::sync::mpsc::channel::<ServeEvent>();
     let (history_tx, history_rx) = std::sync::mpsc::channel::<ServeEvent>();
+    // Shared so shutdown can drop both senders even though whatsapp-rust keeps event
+    // handlers alive for as long as any `Arc<Client>` clone exists.
+    let event_senders = Arc::new(Mutex::new(Some((live_tx, history_tx))));
+    let event_senders_cb = Arc::clone(&event_senders);
 
     let mut builder = Bot::builder().with_backend(store);
     if !config.history {
@@ -1230,15 +1238,18 @@ async fn run_live_stdio(
                     }
                     _ => {}
                 }
-                let live_tx = live_tx.clone();
-                let history_tx = history_tx.clone();
-                async move {
+                if let Some((live_tx, history_tx)) = event_senders_cb
+                    .lock()
+                    .expect("event senders lock")
+                    .as_ref()
+                {
                     if matches!(&*event, Event::HistorySync(_)) {
                         let _ = history_tx.send(ServeEvent::Wa(event));
                     } else {
                         let _ = live_tx.send(ServeEvent::Wa(event));
                     }
                 }
+                async {}
             },
         )
         .build()
@@ -1259,9 +1270,12 @@ async fn run_live_stdio(
         config,
         state_dir,
         Some(fetch),
+        async move {
+            bot_handle.shutdown().await;
+            drop(event_senders.lock().expect("event senders lock").take());
+        },
     )
     .await?;
-    bot_handle.shutdown().await;
     Ok(())
 }
 
@@ -1356,6 +1370,7 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
     config: WhatsAppPluginConfig,
     state_dir: Option<PathBuf>,
     files: Option<FetchFile>,
+    stop_connection: impl std::future::Future<Output = ()>,
 ) -> Result<(), String> {
     let rt_handle = tokio::runtime::Handle::current();
     let blob_lookup = MemoryBlobLookup::default();
@@ -1436,6 +1451,8 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
 
     // Dedicated inbound WhatsApp event translator task.
     // Live events always take priority over queued history batches.
+    let stopping = Arc::new(AtomicBool::new(false));
+    let ev_stopping = Arc::clone(&stopping);
     let ev_body = Arc::clone(&body);
     let ev_stdout = stdout_tx.clone();
     let ev_pending = Arc::clone(&pending_outbound);
@@ -1516,10 +1533,15 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
         };
         let send_percept = |percept: monoharness_body_sdk::PerceptEmitParams| {
             let n = unheard.lock().expect("unheard lock").add(&percept);
-            hand_over(n, percept);
+            if !ev_stopping.load(Ordering::Acquire) {
+                hand_over(n, percept);
+            }
         };
 
         let send_percept_and_wait = |percept: monoharness_body_sdk::PerceptEmitParams| -> bool {
+            if ev_stopping.load(Ordering::Acquire) {
+                return false;
+            }
             let (req_id, wire) = {
                 let mut ob = ev_outbound.lock().expect("outbound lock");
                 let id = ob.next_rpc_id();
@@ -1887,6 +1909,9 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
                             let spool_path = pending_dir
                                 .as_deref()
                                 .and_then(|dir| spool_history_sync(dir, lazy));
+                            if ev_stopping.load(Ordering::Acquire) {
+                                continue;
+                            }
                             seq = seq.saturating_add(1);
                             let prefix = format!("wa-hist-{boot_ts_ms}-{seq}");
                             let batch = {
@@ -1956,6 +1981,11 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
 
             // Emit exactly ONE history percept at a time and wait for the app's answer.
             if let Some(chunk) = pending_chunks.front_mut() {
+                if ev_stopping.load(Ordering::Acquire) {
+                    // Leave spooled history chunks on disk and stop waiting for acks.
+                    pending_chunks.clear();
+                    continue;
+                }
                 if let Some((chat_key, msg_id, percept)) = chunk.items.pop_front() {
                     let acked = send_percept_and_wait(percept);
                     if acked {
@@ -2002,16 +2032,25 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
         let _ = on_demand_log.flush();
     });
 
-    // Read stdin NDJSON frames and route requests vs responses.
-    let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
+    // Read stdin on a dedicated OS thread rather than `tokio::io::stdin()`, because Tokio's
+    // blocking pool stalls `Runtime::drop()` if stdin stays open after `body/shutdown`.
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<io::Result<String>>(128);
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        for line_res in stdin.lock().lines() {
+            if stdin_tx.blocking_send(line_res).is_err() {
+                break;
+            }
+        }
+    });
     loop {
         tokio::select! {
             _ = &mut shutdown_rx => {
                 break;
             }
-            line_res = stdin_lines.next_line() => {
+            line_res = stdin_rx.recv() => {
                 match line_res {
-                    Ok(Some(line)) => {
+                    Some(Ok(line)) => {
                         let trimmed = line.trim();
                         if trimmed.is_empty() {
                             continue;
@@ -2035,8 +2074,8 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
                             }
                         }
                     }
-                    Ok(None) => break,
-                    Err(err) => {
+                    None => break,
+                    Some(Err(err)) => {
                         eprintln!("body-whatsapp stdin error: {err}");
                         break;
                     }
@@ -2048,6 +2087,11 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
     drop(rpc_tx);
     drop(stdout_tx);
     let _ = rpc_worker.await;
+    if let Ok(mut map) = pending_outbound.lock() {
+        map.clear();
+    }
+    stopping.store(true, Ordering::Release);
+    stop_connection.await;
     let _ = event_worker.await;
     let _ = stdout_task.await;
     Ok(())
