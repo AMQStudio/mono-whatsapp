@@ -1032,6 +1032,25 @@ fn end_unlinked(db_path: &Path) -> ! {
     std::process::exit(1);
 }
 
+#[cfg(feature = "fake-phone")]
+fn next_reconnect_backoff(current: Duration, max: Duration) -> Duration {
+    current.saturating_mul(2).min(max)
+}
+
+#[cfg(feature = "fake-phone")]
+fn sleep_unless_stopped(stop: &AtomicBool, total: Duration) -> bool {
+    let mut slept = Duration::ZERO;
+    while slept < total {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let step = (total - slept).min(Duration::from_millis(25));
+        std::thread::sleep(step);
+        slept += step;
+    }
+    !stop.load(Ordering::Acquire)
+}
+
 /// The same as [`run_live_stdio`], with a phone at a local address in place of WhatsApp's servers.
 #[cfg(feature = "fake-phone")]
 async fn run_with_fake_phone(
@@ -1058,8 +1077,15 @@ async fn run_with_fake_phone(
     let state_dir = effective_state_dir(db_path);
     let session = db_path.to_owned();
     let reader = std::thread::spawn(move || {
+        const INITIAL_DELAY: Duration = Duration::from_millis(200);
+        const MAX_DELAY: Duration = Duration::from_secs(5);
+        const GOOD_CONN_WINDOW: Duration = Duration::from_secs(2);
+        let mut delay = INITIAL_DELAY;
         loop {
+            let connected_at = std::time::Instant::now();
+            let mut saw_message = false;
             while let Some(happened) = line.next() {
+                saw_message = true;
                 match happened {
                     FromPhone::LoggedOut => end_unlinked(&session),
                     FromPhone::Message(m) => {
@@ -1107,28 +1133,18 @@ async fn run_with_fake_phone(
             if reader_stop.load(Ordering::Acquire) {
                 break;
             }
-            let mut delay = Duration::from_millis(200);
+            // Reset backoff only after a genuinely working connection (not an immediate hangup).
+            if saw_message || connected_at.elapsed() >= GOOD_CONN_WINDOW {
+                delay = INITIAL_DELAY;
+            }
             loop {
-                if reader_stop.load(Ordering::Acquire) {
+                if !sleep_unless_stopped(&reader_stop, delay) {
                     return;
                 }
-                match line.reconnect(&reader_addr, &hello) {
-                    Ok(new_stream) => {
-                        *reader_slot.lock().expect("phone slot") = Some(new_stream);
-                        break;
-                    }
-                    Err(_) => {
-                        let mut slept = Duration::ZERO;
-                        while slept < delay {
-                            if reader_stop.load(Ordering::Acquire) {
-                                return;
-                            }
-                            let step = (delay - slept).min(Duration::from_millis(50));
-                            std::thread::sleep(step);
-                            slept += step;
-                        }
-                        delay = (delay * 2).min(Duration::from_secs(1));
-                    }
+                delay = next_reconnect_backoff(delay, MAX_DELAY);
+                if let Ok(new_stream) = line.reconnect(&reader_addr, &hello) {
+                    *reader_slot.lock().expect("phone slot") = Some(new_stream);
+                    break;
                 }
             }
         }
@@ -2426,5 +2442,33 @@ mod tests {
             .filter_map(Value::as_str)
             .collect();
         assert_eq!(args, vec!["pair", "--json"]);
+    }
+
+    #[cfg(feature = "fake-phone")]
+    #[test]
+    fn fake_phone_reconnect_backoff_grows_caps_and_stops_immediately() {
+        let max = Duration::from_secs(5);
+        let mut d = Duration::from_millis(200);
+        let mut seq = Vec::new();
+        for _ in 0..7 {
+            seq.push(d);
+            d = next_reconnect_backoff(d, max);
+        }
+        assert_eq!(
+            seq,
+            vec![
+                Duration::from_millis(200),
+                Duration::from_millis(400),
+                Duration::from_millis(800),
+                Duration::from_millis(1600),
+                Duration::from_millis(3200),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            ]
+        );
+        let stop = AtomicBool::new(true);
+        let t0 = std::time::Instant::now();
+        assert!(!sleep_unless_stopped(&stop, Duration::from_secs(5)));
+        assert!(t0.elapsed() < Duration::from_millis(200));
     }
 }
