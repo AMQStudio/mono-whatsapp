@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use whatsapp_rust::client::ClientError;
 use whatsapp_rust::media::{self, AudioOptions, DocumentOptions, ImageOptions, VideoOptions};
+use whatsapp_rust::send::SendError;
 use whatsapp_rust::upload::UploadOptions;
 use whatsapp_rust::wacore::download::MediaType;
 use whatsapp_rust::wacore::proto_helpers::{MessageBuilderExt, MessageExt};
@@ -13,6 +15,25 @@ use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{ChatStateType, Client, Jid, RevokeType, buffa};
 
 use crate::types::{MediaKind, bare_jid_string};
+
+/// How a failure begins when the plugin knows for certain that nothing was sent.
+pub const NOT_SENT_PREFIX: &str = "nothing was sent";
+
+/// Formats an error whose message certainly reached nobody before sending began.
+pub(crate) fn not_sent_err(detail: impl std::fmt::Display) -> String {
+    format!("{NOT_SENT_PREFIX}: {detail}")
+}
+
+/// Keeps the `nothing was sent` prefix only when `whatsapp-rust` failed before sending.
+pub(crate) fn map_send_error(op: &str, err: SendError) -> String {
+    match &err {
+        SendError::NotLoggedIn
+        | SendError::Client(ClientError::NotConnected | ClientError::NotLoggedIn) => {
+            not_sent_err(format!("{op} failed: {err}"))
+        }
+        _ => format!("{op} failed: {err}"),
+    }
+}
 
 /// Prepared media item ready for upload + dispatch.
 #[derive(Debug, Clone)]
@@ -394,6 +415,16 @@ impl LiveWhatsAppTransport {
     pub fn client(&self) -> &Arc<Client> {
         &self.client
     }
+
+    fn ensure_connected(&self) -> Result<(), String> {
+        if !self.client.is_connected() {
+            return Err(not_sent_err("WhatsApp is not connected"));
+        }
+        if !self.client.is_logged_in() {
+            return Err(not_sent_err("WhatsApp is not logged in"));
+        }
+        Ok(())
+    }
 }
 
 impl WhatsAppTransport for LiveWhatsAppTransport {
@@ -411,6 +442,7 @@ impl WhatsAppTransport for LiveWhatsAppTransport {
         text: &str,
         context: Option<wa::ContextInfo>,
     ) -> Result<String, String> {
+        self.ensure_connected()?;
         let msg = match context {
             Some(ctx) => wa::Message::text_with_context(text, ctx),
             None => wa::Message::text(text),
@@ -418,7 +450,7 @@ impl WhatsAppTransport for LiveWhatsAppTransport {
         let res = self
             .rt
             .block_on(self.client.send_message(chat.clone(), msg))
-            .map_err(|e| format!("send_message failed: {e}"))?;
+            .map_err(|e| map_send_error("send_message", e))?;
         Ok(res.message_id)
     }
 
@@ -428,10 +460,11 @@ impl WhatsAppTransport for LiveWhatsAppTransport {
         target_key: wa::MessageKey,
         emoji: &str,
     ) -> Result<String, String> {
+        self.ensure_connected()?;
         let res = self
             .rt
             .block_on(self.client.send_reaction(chat.clone(), target_key, emoji))
-            .map_err(|e| format!("send_reaction failed: {e}"))?;
+            .map_err(|e| map_send_error("send_reaction", e))?;
         Ok(res.message_id)
     }
 
@@ -442,8 +475,9 @@ impl WhatsAppTransport for LiveWhatsAppTransport {
     }
 
     fn send_media(&mut self, chat: &Jid, items: &[PreparedMedia]) -> Result<Vec<String>, String> {
+        self.ensure_connected()?;
         let mut ids = Vec::with_capacity(items.len());
-        for item in items {
+        for (idx, item) in items.iter().enumerate() {
             let media_type = match item.kind {
                 MediaKind::Image => MediaType::Image,
                 MediaKind::Video => MediaType::Video,
@@ -457,7 +491,13 @@ impl WhatsAppTransport for LiveWhatsAppTransport {
                     media_type,
                     UploadOptions::default(),
                 ))
-                .map_err(|e| format!("media upload failed: {e}"))?;
+                .map_err(|e| {
+                    if idx == 0 {
+                        not_sent_err(format!("media upload failed: {e}"))
+                    } else {
+                        format!("media upload failed: {e}")
+                    }
+                })?;
 
             let msg = match item.kind {
                 MediaKind::Image => media::image_message(
@@ -504,13 +544,20 @@ impl WhatsAppTransport for LiveWhatsAppTransport {
             let res = self
                 .rt
                 .block_on(self.client.send_message(chat.clone(), msg))
-                .map_err(|e| format!("media send_message failed: {e}"))?;
+                .map_err(|e| {
+                    if idx == 0 {
+                        map_send_error("media send_message", e)
+                    } else {
+                        format!("media send_message failed: {e}")
+                    }
+                })?;
             ids.push(res.message_id);
         }
         Ok(ids)
     }
 
     fn send_sticker(&mut self, chat: &Jid, sticker: &PreparedSticker) -> Result<String, String> {
+        self.ensure_connected()?;
         let upload = self
             .rt
             .block_on(self.client.upload(
@@ -518,7 +565,7 @@ impl WhatsAppTransport for LiveWhatsAppTransport {
                 MediaType::Sticker,
                 UploadOptions::default(),
             ))
-            .map_err(|e| format!("sticker upload failed: {e}"))?;
+            .map_err(|e| not_sent_err(format!("sticker upload failed: {e}")))?;
         let msg = wa::Message {
             sticker_message: buffa::MessageField::some(wa::message::StickerMessage {
                 url: Some(upload.url),
@@ -547,7 +594,7 @@ impl WhatsAppTransport for LiveWhatsAppTransport {
         let res = self
             .rt
             .block_on(self.client.send_message(chat.clone(), msg))
-            .map_err(|e| format!("sticker send_message failed: {e}"))?;
+            .map_err(|e| map_send_error("sticker send_message", e))?;
         Ok(res.message_id)
     }
 
@@ -1143,5 +1190,33 @@ impl WhatsAppTransport for OfflineWhatsAppTransport {
         self.lid_to_phone
             .get(&lid.user.to_string())
             .map(|p| Jid::pn(p.clone()))
+    }
+}
+
+#[cfg(test)]
+mod certainty_tests {
+    use super::*;
+
+    #[test]
+    fn maps_pre_send_disconnect_to_not_sent_and_keeps_post_send_uncertain() {
+        assert!(
+            map_send_error("send_message", SendError::NotLoggedIn).starts_with(NOT_SENT_PREFIX)
+        );
+        assert!(
+            map_send_error("send_message", SendError::Client(ClientError::NotConnected))
+                .starts_with(NOT_SENT_PREFIX)
+        );
+        assert!(
+            map_send_error("send_message", SendError::Client(ClientError::NotLoggedIn))
+                .starts_with(NOT_SENT_PREFIX)
+        );
+        let uncertain = map_send_error(
+            "send_message",
+            SendError::InvalidRequest("socket dropped after write".to_owned()),
+        );
+        assert!(
+            !uncertain.starts_with(NOT_SENT_PREFIX),
+            "post-send error must stay uncertain: {uncertain}"
+        );
     }
 }

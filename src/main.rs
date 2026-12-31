@@ -28,7 +28,6 @@ use monoharness_body_sdk::{
     sha256_hex,
 };
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use whatsapp_rust::bot::Bot;
 use whatsapp_rust::pair_code::PairCodeOptions;
@@ -1033,6 +1032,25 @@ fn end_unlinked(db_path: &Path) -> ! {
     std::process::exit(1);
 }
 
+#[cfg(feature = "fake-phone")]
+fn next_reconnect_backoff(current: Duration, max: Duration) -> Duration {
+    current.saturating_mul(2).min(max)
+}
+
+#[cfg(feature = "fake-phone")]
+fn sleep_unless_stopped(stop: &AtomicBool, total: Duration) -> bool {
+    let mut slept = Duration::ZERO;
+    while slept < total {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let step = (total - slept).min(Duration::from_millis(25));
+        std::thread::sleep(step);
+        slept += step;
+    }
+    !stop.load(Ordering::Acquire)
+}
+
 /// The same as [`run_live_stdio`], with a phone at a local address in place of WhatsApp's servers.
 #[cfg(feature = "fake-phone")]
 async fn run_with_fake_phone(
@@ -1048,52 +1066,86 @@ async fn run_with_fake_phone(
     let own = device.map_err(|e| e.to_string())?.and_then(|d| d.pn);
     let hello = serde_json::json!({ "op": "serve", "own": own.as_ref().map(ToString::to_string) });
     let (phone, mut line) = call(address, &hello, own)?;
+    let phone_slot = phone.stream_slot();
+    let reader_slot = Arc::clone(&phone_slot);
+    let stop_slot = Arc::clone(&phone_slot);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let reader_stop = Arc::clone(&stop_flag);
+    let reader_addr = address.to_owned();
     let (live_tx, live_rx) = std::sync::mpsc::channel::<ServeEvent>();
     let (history_tx, history_rx) = std::sync::mpsc::channel::<ServeEvent>();
     let state_dir = effective_state_dir(db_path);
     let session = db_path.to_owned();
-    std::thread::spawn(move || {
-        while let Some(happened) = line.next() {
-            match happened {
-                FromPhone::LoggedOut => end_unlinked(&session),
-                FromPhone::Message(m) => {
-                    let event = Event::Messages(
-                        whatsapp_rust::types::events::MessageBatch::builder()
-                            .messages(vec![*m].into())
-                            .origin(whatsapp_rust::types::events::BatchOrigin::Live)
-                            .build(),
-                    );
-                    if live_tx.send(ServeEvent::Wa(Arc::new(event))).is_err() {
-                        break;
+    let reader = std::thread::spawn(move || {
+        const INITIAL_DELAY: Duration = Duration::from_millis(200);
+        const MAX_DELAY: Duration = Duration::from_secs(5);
+        const GOOD_CONN_WINDOW: Duration = Duration::from_secs(2);
+        let mut delay = INITIAL_DELAY;
+        loop {
+            let connected_at = std::time::Instant::now();
+            let mut saw_message = false;
+            while let Some(happened) = line.next() {
+                saw_message = true;
+                match happened {
+                    FromPhone::LoggedOut => end_unlinked(&session),
+                    FromPhone::Message(m) => {
+                        let event = Event::Messages(
+                            whatsapp_rust::types::events::MessageBatch::builder()
+                                .messages(vec![*m].into())
+                                .origin(whatsapp_rust::types::events::BatchOrigin::Live)
+                                .build(),
+                        );
+                        if live_tx.send(ServeEvent::Wa(Arc::new(event))).is_err() {
+                            return;
+                        }
                     }
-                }
-                FromPhone::Groups => {
-                    if live_tx.send(ServeEvent::Groups).is_err() {
-                        break;
+                    FromPhone::Groups => {
+                        if live_tx.send(ServeEvent::Groups).is_err() {
+                            return;
+                        }
                     }
-                }
-                FromPhone::HistorySync(sync) => {
-                    if history_tx
-                        .send(ServeEvent::Wa(Arc::new(Event::HistorySync(sync))))
-                        .is_err()
-                    {
-                        break;
+                    FromPhone::HistorySync(sync) => {
+                        if history_tx
+                            .send(ServeEvent::Wa(Arc::new(Event::HistorySync(sync))))
+                            .is_err()
+                        {
+                            return;
+                        }
                     }
-                }
-                FromPhone::Channel { jid, title } => {
-                    if live_tx.send(ServeEvent::ChannelTitle(jid, title)).is_err() {
-                        break;
+                    FromPhone::Channel { jid, title } => {
+                        if live_tx.send(ServeEvent::ChannelTitle(jid, title)).is_err() {
+                            return;
+                        }
                     }
-                }
-                FromPhone::ChannelMessages { messages } => {
-                    if history_tx
-                        .send(ServeEvent::ChannelMessages(messages))
-                        .is_err()
-                    {
-                        break;
+                    FromPhone::ChannelMessages { messages } => {
+                        if history_tx
+                            .send(ServeEvent::ChannelMessages(messages))
+                            .is_err()
+                        {
+                            return;
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
+            }
+            // Mark disconnected immediately so sends fail with "nothing was sent" before writing.
+            reader_slot.lock().expect("phone slot").take();
+            if reader_stop.load(Ordering::Acquire) {
+                break;
+            }
+            // Reset backoff only after a genuinely working connection (not an immediate hangup).
+            if saw_message || connected_at.elapsed() >= GOOD_CONN_WINDOW {
+                delay = INITIAL_DELAY;
+            }
+            loop {
+                if !sleep_unless_stopped(&reader_stop, delay) {
+                    return;
+                }
+                delay = next_reconnect_backoff(delay, MAX_DELAY);
+                if let Ok(new_stream) = line.reconnect(&reader_addr, &hello) {
+                    *reader_slot.lock().expect("phone slot") = Some(new_stream);
+                    break;
+                }
             }
         }
     });
@@ -1106,6 +1158,13 @@ async fn run_with_fake_phone(
         config,
         state_dir,
         None,
+        async move {
+            stop_flag.store(true, Ordering::Release);
+            if let Some(stream) = stop_slot.lock().expect("phone slot").take() {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            let _ = tokio::task::spawn_blocking(move || reader.join()).await;
+        },
     )
     .await
 }
@@ -1186,6 +1245,10 @@ async fn run_live_stdio(
     let boot_ts_ms = now_epoch_ms();
     let (live_tx, live_rx) = std::sync::mpsc::channel::<ServeEvent>();
     let (history_tx, history_rx) = std::sync::mpsc::channel::<ServeEvent>();
+    // Shared so shutdown can drop both senders even though whatsapp-rust keeps event
+    // handlers alive for as long as any `Arc<Client>` clone exists.
+    let event_senders = Arc::new(Mutex::new(Some((live_tx, history_tx))));
+    let event_senders_cb = Arc::clone(&event_senders);
 
     let mut builder = Bot::builder().with_backend(store);
     if !config.history {
@@ -1230,15 +1293,18 @@ async fn run_live_stdio(
                     }
                     _ => {}
                 }
-                let live_tx = live_tx.clone();
-                let history_tx = history_tx.clone();
-                async move {
+                if let Some((live_tx, history_tx)) = event_senders_cb
+                    .lock()
+                    .expect("event senders lock")
+                    .as_ref()
+                {
                     if matches!(&*event, Event::HistorySync(_)) {
                         let _ = history_tx.send(ServeEvent::Wa(event));
                     } else {
                         let _ = live_tx.send(ServeEvent::Wa(event));
                     }
                 }
+                async {}
             },
         )
         .build()
@@ -1259,9 +1325,12 @@ async fn run_live_stdio(
         config,
         state_dir,
         Some(fetch),
+        async move {
+            bot_handle.shutdown().await;
+            drop(event_senders.lock().expect("event senders lock").take());
+        },
     )
     .await?;
-    bot_handle.shutdown().await;
     Ok(())
 }
 
@@ -1356,6 +1425,7 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
     config: WhatsAppPluginConfig,
     state_dir: Option<PathBuf>,
     files: Option<FetchFile>,
+    stop_connection: impl std::future::Future<Output = ()>,
 ) -> Result<(), String> {
     let rt_handle = tokio::runtime::Handle::current();
     let blob_lookup = MemoryBlobLookup::default();
@@ -1436,6 +1506,8 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
 
     // Dedicated inbound WhatsApp event translator task.
     // Live events always take priority over queued history batches.
+    let stopping = Arc::new(AtomicBool::new(false));
+    let ev_stopping = Arc::clone(&stopping);
     let ev_body = Arc::clone(&body);
     let ev_stdout = stdout_tx.clone();
     let ev_pending = Arc::clone(&pending_outbound);
@@ -1516,10 +1588,15 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
         };
         let send_percept = |percept: monoharness_body_sdk::PerceptEmitParams| {
             let n = unheard.lock().expect("unheard lock").add(&percept);
-            hand_over(n, percept);
+            if !ev_stopping.load(Ordering::Acquire) {
+                hand_over(n, percept);
+            }
         };
 
         let send_percept_and_wait = |percept: monoharness_body_sdk::PerceptEmitParams| -> bool {
+            if ev_stopping.load(Ordering::Acquire) {
+                return false;
+            }
             let (req_id, wire) = {
                 let mut ob = ev_outbound.lock().expect("outbound lock");
                 let id = ob.next_rpc_id();
@@ -1887,6 +1964,9 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
                             let spool_path = pending_dir
                                 .as_deref()
                                 .and_then(|dir| spool_history_sync(dir, lazy));
+                            if ev_stopping.load(Ordering::Acquire) {
+                                continue;
+                            }
                             seq = seq.saturating_add(1);
                             let prefix = format!("wa-hist-{boot_ts_ms}-{seq}");
                             let batch = {
@@ -1956,6 +2036,11 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
 
             // Emit exactly ONE history percept at a time and wait for the app's answer.
             if let Some(chunk) = pending_chunks.front_mut() {
+                if ev_stopping.load(Ordering::Acquire) {
+                    // Leave spooled history chunks on disk and stop waiting for acks.
+                    pending_chunks.clear();
+                    continue;
+                }
                 if let Some((chat_key, msg_id, percept)) = chunk.items.pop_front() {
                     let acked = send_percept_and_wait(percept);
                     if acked {
@@ -2002,16 +2087,25 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
         let _ = on_demand_log.flush();
     });
 
-    // Read stdin NDJSON frames and route requests vs responses.
-    let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
+    // Read stdin on a dedicated OS thread rather than `tokio::io::stdin()`, because Tokio's
+    // blocking pool stalls `Runtime::drop()` if stdin stays open after `body/shutdown`.
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<io::Result<String>>(128);
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        for line_res in stdin.lock().lines() {
+            if stdin_tx.blocking_send(line_res).is_err() {
+                break;
+            }
+        }
+    });
     loop {
         tokio::select! {
             _ = &mut shutdown_rx => {
                 break;
             }
-            line_res = stdin_lines.next_line() => {
+            line_res = stdin_rx.recv() => {
                 match line_res {
-                    Ok(Some(line)) => {
+                    Some(Ok(line)) => {
                         let trimmed = line.trim();
                         if trimmed.is_empty() {
                             continue;
@@ -2035,8 +2129,8 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
                             }
                         }
                     }
-                    Ok(None) => break,
-                    Err(err) => {
+                    None => break,
+                    Some(Err(err)) => {
                         eprintln!("body-whatsapp stdin error: {err}");
                         break;
                     }
@@ -2048,6 +2142,11 @@ async fn serve<T: WhatsAppTransport + Send + 'static>(
     drop(rpc_tx);
     drop(stdout_tx);
     let _ = rpc_worker.await;
+    if let Ok(mut map) = pending_outbound.lock() {
+        map.clear();
+    }
+    stopping.store(true, Ordering::Release);
+    stop_connection.await;
     let _ = event_worker.await;
     let _ = stdout_task.await;
     Ok(())
@@ -2343,5 +2442,33 @@ mod tests {
             .filter_map(Value::as_str)
             .collect();
         assert_eq!(args, vec!["pair", "--json"]);
+    }
+
+    #[cfg(feature = "fake-phone")]
+    #[test]
+    fn fake_phone_reconnect_backoff_grows_caps_and_stops_immediately() {
+        let max = Duration::from_secs(5);
+        let mut d = Duration::from_millis(200);
+        let mut seq = Vec::new();
+        for _ in 0..7 {
+            seq.push(d);
+            d = next_reconnect_backoff(d, max);
+        }
+        assert_eq!(
+            seq,
+            vec![
+                Duration::from_millis(200),
+                Duration::from_millis(400),
+                Duration::from_millis(800),
+                Duration::from_millis(1600),
+                Duration::from_millis(3200),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            ]
+        );
+        let stop = AtomicBool::new(true);
+        let t0 = std::time::Instant::now();
+        assert!(!sleep_unless_stopped(&stop, Duration::from_secs(5)));
+        assert!(t0.elapsed() < Duration::from_millis(200));
     }
 }

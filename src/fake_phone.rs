@@ -96,7 +96,7 @@ pub enum FromPhone {
 }
 
 pub struct FakePhone {
-    line: TcpStream,
+    line: Arc<Mutex<Option<TcpStream>>>,
     own: Option<Jid>,
     sent: u64,
     groups: Groups,
@@ -132,7 +132,7 @@ pub fn call(
     );
     Ok((
         FakePhone {
-            line,
+            line: Arc::new(Mutex::new(Some(line))),
             own: own.clone(),
             sent: 0,
             groups: Arc::clone(&groups),
@@ -150,6 +150,15 @@ pub fn call(
 }
 
 impl PhoneLine {
+    /// Re-dials the phone after the socket dropped, preserving cached groups/channels/media.
+    pub fn reconnect(&mut self, address: &str, hello: &Value) -> Result<TcpStream, String> {
+        let mut line =
+            TcpStream::connect(address).map_err(|e| format!("no phone at {address}: {e}"))?;
+        writeln!(line, "{hello}").map_err(|e| e.to_string())?;
+        let reader = BufReader::new(line.try_clone().map_err(|e| e.to_string())?);
+        self.lines = reader.lines();
+        Ok(line)
+    }
     /// Waits for the next thing that happens on the phone; `None` when it hung up.
     /// Bad or unreadable lines are logged to stderr and skipped without closing the stream.
     #[allow(clippy::should_implement_trait)]
@@ -629,11 +638,21 @@ fn chrono_at(ms: i64) -> Option<whatsapp_rust::chrono::DateTime<whatsapp_rust::c
 }
 
 impl FakePhone {
+    /// Shares the current socket slot so the reader thread can clear it on drop and swap it on reconnect.
+    #[must_use]
+    pub fn stream_slot(&self) -> Arc<Mutex<Option<TcpStream>>> {
+        Arc::clone(&self.line)
+    }
+
     fn send(&mut self, mut what: Value) -> Result<String, String> {
+        let mut guard = self.line.lock().expect("fake phone stream");
+        let Some(stream) = guard.as_mut() else {
+            return Err(crate::transport::not_sent_err("the phone is disconnected"));
+        };
         self.sent += 1;
         let id = format!("FAKE{:08}", self.sent);
         what["id"] = json!(id);
-        writeln!(self.line, "{what}").map_err(|e| format!("the phone is off: {e}"))?;
+        writeln!(stream, "{what}").map_err(|e| format!("the phone is off: {e}"))?;
         Ok(id)
     }
 }
@@ -819,5 +838,64 @@ impl WhatsAppTransport for FakePhone {
                     .and_then(|s| s.direct_path.clone())
             });
         Ok(id.and_then(|id| self.media.lock().expect("media").get(&id).cloned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn fake_phone_reports_certain_disconnect_uncertain_write_error_and_reconnects() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        let hello = json!({ "op": "serve" });
+        let (mut phone, mut line) = call(&addr, &hello, None).expect("connect");
+        let (server_sock1, _) = listener.accept().expect("accept 1");
+        let chat: Jid = "6285100000001@s.whatsapp.net".parse().expect("jid");
+
+        // Disconnected before sending (slot cleared after EOF) -> certain "nothing was sent".
+        phone.stream_slot().lock().expect("slot").take();
+        let err = phone.send_text(&chat, "hello", None).unwrap_err();
+        assert!(
+            err.starts_with(crate::transport::NOT_SENT_PREFIX),
+            "expected not-sent prefix, got: {err}"
+        );
+
+        // Reconnect succeeds and restores sending.
+        let new_stream = line.reconnect(&addr, &hello).expect("reconnect");
+        let (server_sock2, _) = listener.accept().expect("accept 2");
+        *phone.stream_slot().lock().expect("slot") = Some(new_stream);
+        let id = phone
+            .send_text(&chat, "after reconnect", None)
+            .expect("send");
+        assert!(id.starts_with("FAKE"));
+        let mut reader = BufReader::new(server_sock2.try_clone().expect("clone"));
+        let mut buf = String::new();
+        reader.read_line(&mut buf).expect("read handshake");
+        buf.clear();
+        reader.read_line(&mut buf).expect("read msg");
+        assert!(buf.contains("after reconnect"));
+
+        // Closed peer while slot still holds socket -> error during write stays uncertain.
+        drop(reader);
+        drop(server_sock1);
+        drop(server_sock2);
+        let mut err_during = None;
+        for _ in 0..50 {
+            match phone.send_text(&chat, "probe", None) {
+                Ok(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(err) => {
+                    err_during = Some(err);
+                    break;
+                }
+            }
+        }
+        let err_during = err_during.expect("expected write error after peer closed");
+        assert!(
+            !err_during.starts_with(crate::transport::NOT_SENT_PREFIX),
+            "write error while connected must stay uncertain, got: {err_during}"
+        );
     }
 }
