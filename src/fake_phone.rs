@@ -867,7 +867,9 @@ mod tests {
         let new_stream = line.reconnect(&addr, &hello).expect("reconnect");
         let (server_sock2, _) = listener.accept().expect("accept 2");
         *phone.stream_slot().lock().expect("slot") = Some(new_stream);
-        let id = phone.send_text(&chat, "after reconnect", None).expect("send");
+        let id = phone
+            .send_text(&chat, "after reconnect", None)
+            .expect("send");
         assert!(id.starts_with("FAKE"));
         let mut reader = BufReader::new(server_sock2.try_clone().expect("clone"));
         let mut buf = String::new();
