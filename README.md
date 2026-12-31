@@ -17,11 +17,11 @@ To let an assistant only read along, switch on **Read only** (`read_only = true`
 
 ## Build / test
 
-Needs [`mono-sdk`](https://github.com/AMQStudio/mono-sdk) in a folder next to this one:
+Needs [`mono-sdk`](https://github.com/ergatiks/mono-sdk) in a folder next to this one:
 
 ```sh
-git clone https://github.com/AMQStudio/mono-sdk
-git clone https://github.com/AMQStudio/mono-whatsapp
+git clone https://github.com/ergatiks/mono-sdk
+git clone https://github.com/ergatiks/mono-whatsapp
 cd mono-whatsapp
 cargo test
 cargo build --release   # produces body-whatsapp
